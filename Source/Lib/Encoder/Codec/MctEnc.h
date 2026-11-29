@@ -16,7 +16,7 @@ extern "C" {
  * decoder's inverse_rct() (Source/Lib/Decoder/Codec/Mct.c). Operates in place on one row of
  * already-NLT-scaled (post nlt_input_scaling_line) int32 wavelet-domain samples, one row at
  * a time, matching the nlt_input_scaling_line() per-line convention. */
-void forward_rct_line(int32_t* comp0, int32_t* comp1, int32_t* comp2, uint32_t width);
+void forward_rct_line_c(int32_t* comp0, int32_t* comp1, int32_t* comp2, uint32_t width);
 
 #ifdef __cplusplus
 }
