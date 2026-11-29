@@ -10,7 +10,7 @@
  * (i0,i1,i2) on exit. The (i1+i2)>>2 term is added here and subtracted identically on
  * decode using the same i1/i2, so it cancels exactly regardless of rounding - this is a
  * bit-exact inverse, not an approximation. */
-void forward_rct_line(int32_t* comp0, int32_t* comp1, int32_t* comp2, uint32_t width) {
+void forward_rct_line_c(int32_t* comp0, int32_t* comp1, int32_t* comp2, uint32_t width) {
     for (uint32_t x = 0; x < width; x++) {
         int32_t o0 = comp0[x];
         int32_t o1 = comp1[x];
