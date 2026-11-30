@@ -156,8 +156,8 @@ cd ../..
 ## Performance tests
 
 - `PerformanceTestSampleApp.sh [samples] [avx512|avx2|sse|c]`: measures `Bin/Release/SvtJpegxsEncApp` and
-  `Bin/Release/SvtJpegxsDecApp`. The default asm level is `avx512`, the only level checked against baselines; other levels
-  are reported only.
+  `Bin/Release/SvtJpegxsDecApp`. The default asm level is `avx512`; both `avx512` and `avx2` are checked against
+  baselines, while `sse` and `c` are reported only.
 - `PerformanceTestFfmpegPlugin.sh [samples]`: measures `ffmpeg` found on PATH.
 - `PerformanceTestGstreamer.sh [samples]`: measures `gst-launch-1.0` with the svtjpegxs plugin (source `gst-plugin-env.sh`
   first).

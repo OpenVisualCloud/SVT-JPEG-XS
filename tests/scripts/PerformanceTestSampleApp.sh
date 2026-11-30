@@ -35,11 +35,13 @@ for app in "$ENC_APP" "$DEC_APP"; do
     echo "$(basename "$app") loads: $(ldd "$app" 2>&1 | grep -io 'libSvtJpegxs.*' || echo 'libSvtJpegxs not found')"
 done
 
-# Baselines in MATRIX below are calibrated for avx512 only - the default and the only tier this
-# script enforces a regression threshold against. avx2/sse/c have no calibrated baseline, so they
-# are measured and reported (Status=INFO) but never fail the script.
-ENFORCE=1
-[ "$ASM_LEVEL" != "avx512" ] && ENFORCE=0
+# Baselines in MATRIX below are calibrated for avx512 and avx2 (written as "avx512/avx2" in each
+# baseline column) - the two tiers this script enforces a regression threshold against. sse/c have
+# no calibrated baseline, so they are measured and reported (Status=INFO) but never fail the script.
+ENFORCE=0
+case "$ASM_LEVEL" in
+    avx512 | avx2) ENFORCE=1 ;;
+esac
 REGRESSION_THRESHOLD_PCT=5  # max % FPS drop vs. baseline before failing
 SCRIPT_FAILED=0             # set by check_result() on any failure
 
@@ -158,56 +160,58 @@ if [ ! -f "$CSV_FILE" ] || [ "$(head -n 1 "$CSV_FILE")" != "$CSV_HEADER" ]; then
 fi
 echo "CSV ready, entering test matrix loop"
 
-# Matrix: Name|Width|Height|BitDepth|Format|Framerate|BPP|Threads|SourceFile|Baseline_Enc_FPS|Baseline_Dec_FPS|ExtraEncArgs(optional)|ExtraDecArgs(optional)|FramesOverride(optional)
-# SourceFile "SYNTH:yuva422"/"SYNTH:yuva444" is a sentinel meaning "use the on-the-fly synthesized file above",
-# since no real 4-component sample fixture exists in $SAMPLES_DIR.
+# Matrix: Name|Width|Height|BitDepth|Format|Framerate|BPP|Threads|SourceFile|Baseline_Enc_FPS(avx512/avx2)|Baseline_Dec_FPS(avx512/avx2)|ExtraEncArgs(optional)|ExtraDecArgs(optional)|FramesOverride(optional)
+# Each baseline column holds either "avx512/avx2" or a single "avx512" value (in which case avx2
+# resolves to N/A until calibrated).
+# SourceFile "SYNTH:yuva422"/"SYNTH:yuva444"/"SYNTH:yuv444"/"SYNTH:v210" is a sentinel meaning "use
+# the on-the-fly synthesized file above", since no real fixture exists in $SAMPLES_DIR.
 # FramesOverride, when set, replaces the global $FRAMES for that row's -n arg - needed by rows
 # whose per-frame output size can be much larger than the lossy CBR rows (e.g. lossless), where
 # running the full $FRAMES would blow the ramdisk tmpfs budget below.
 MATRIX=(
     # 1080p yuva422 (4:2:2:4) 8-bit - 4.0 BPP Thread Scaling. Baselines calibrated from the
     # CI runner's own measurements (dev-sandbox numbers were faster/slower than this host).
-    "1080p60_yuva422p8|1920|1080|8|yuva422|60|4.0|1|SYNTH:yuva422|83|173"
-    "1080p60_yuva422p8|1920|1080|8|yuva422|60|4.0|8|SYNTH:yuva422|491|841"
+    "1080p60_yuva422p8|1920|1080|8|yuva422|60|4.0|1|SYNTH:yuva422|83/68|173/126"
+    "1080p60_yuva422p8|1920|1080|8|yuva422|60|4.0|8|SYNTH:yuva422|491/401|841/621"
 
     # 1080p rgba/yuva444 (4:4:4:4) 8-bit - 5.0 BPP Thread Scaling.
-    "1080p60_yuva444p8|1920|1080|8|rgba|60|5.0|1|SYNTH:yuva444|66|138"
-    "1080p60_yuva444p8|1920|1080|8|rgba|60|5.0|8|SYNTH:yuva444|391|657"
+    "1080p60_yuva444p8|1920|1080|8|rgba|60|5.0|1|SYNTH:yuva444|66/55|138/101"
+    "1080p60_yuva444p8|1920|1080|8|rgba|60|5.0|8|SYNTH:yuva444|391/326|657/491"
 
     # 1080p 422p 10-bit - 1.5 BPP Thread Scaling
-    "1080p60_422p10|1920|1080|10|yuv422|60|1.5|1|encoder_tests/touchdown_1080p_yuv422p_10_bit_le_60_frames.yuv|132|286"
-    "1080p60_422p10|1920|1080|10|yuv422|60|1.5|8|encoder_tests/touchdown_1080p_yuv422p_10_bit_le_60_frames.yuv|768|1290"
+    "1080p60_422p10|1920|1080|10|yuv422|60|1.5|1|encoder_tests/touchdown_1080p_yuv422p_10_bit_le_60_frames.yuv|132/108|286/203"
+    "1080p60_422p10|1920|1080|10|yuv422|60|1.5|8|encoder_tests/touchdown_1080p_yuv422p_10_bit_le_60_frames.yuv|768/636|1290/952"
 
     # 1080p 422p 10-bit - 3.0 BPP Thread Scaling
-    "1080p60_422p10|1920|1080|10|yuv422|60|3.0|1|encoder_tests/touchdown_1080p_yuv422p_10_bit_le_60_frames.yuv|124|238"
-    "1080p60_422p10|1920|1080|10|yuv422|60|3.0|8|encoder_tests/touchdown_1080p_yuv422p_10_bit_le_60_frames.yuv|725|1111"
+    "1080p60_422p10|1920|1080|10|yuv422|60|3.0|1|encoder_tests/touchdown_1080p_yuv422p_10_bit_le_60_frames.yuv|124/101|238/178"
+    "1080p60_422p10|1920|1080|10|yuv422|60|3.0|8|encoder_tests/touchdown_1080p_yuv422p_10_bit_le_60_frames.yuv|725/592|1111/860"
 
     # 1080p 420p 10-bit - 1.5 BPP Thread Scaling
-    "1080p60_420p10|1920|1080|10|yuv420|60|1.5|1|encoder_tests/touchdown_1080p_yuv420p_10_bit_le_60_frames.yuv|162|350"
-    "1080p60_420p10|1920|1080|10|yuv420|60|1.5|8|encoder_tests/touchdown_1080p_yuv420p_10_bit_le_60_frames.yuv|937|1637"
+    "1080p60_420p10|1920|1080|10|yuv420|60|1.5|1|encoder_tests/touchdown_1080p_yuv420p_10_bit_le_60_frames.yuv|162/133|350/244"
+    "1080p60_420p10|1920|1080|10|yuv420|60|1.5|8|encoder_tests/touchdown_1080p_yuv420p_10_bit_le_60_frames.yuv|937/777|1637/1183"
 
     # 1080p 420p 10-bit - 3.0 BPP Thread Scaling
-    "1080p60_420p10|1920|1080|10|yuv420|60|3.0|1|encoder_tests/touchdown_1080p_yuv420p_10_bit_le_60_frames.yuv|147|279"
-    "1080p60_420p10|1920|1080|10|yuv420|60|3.0|8|encoder_tests/touchdown_1080p_yuv420p_10_bit_le_60_frames.yuv|852|1364"
+    "1080p60_420p10|1920|1080|10|yuv420|60|3.0|1|encoder_tests/touchdown_1080p_yuv420p_10_bit_le_60_frames.yuv|147/119|279/211"
+    "1080p60_420p10|1920|1080|10|yuv420|60|3.0|8|encoder_tests/touchdown_1080p_yuv420p_10_bit_le_60_frames.yuv|852/699|1364/1048"
 
     # 1080p 422p 8-bit - 1.5 BPP Thread Scaling
-    "1080p60_422p8|1920|1080|8|yuv422|60|1.5|1|encoder_tests/touchdown_1080p_yuv422p_8_bit_60_frames.yuv|135|311"
-    "1080p60_422p8|1920|1080|8|yuv422|60|1.5|8|encoder_tests/touchdown_1080p_yuv422p_8_bit_60_frames.yuv|797|1442"
+    "1080p60_422p8|1920|1080|8|yuv422|60|1.5|1|encoder_tests/touchdown_1080p_yuv422p_8_bit_60_frames.yuv|135/110|311/213"
+    "1080p60_422p8|1920|1080|8|yuv422|60|1.5|8|encoder_tests/touchdown_1080p_yuv422p_8_bit_60_frames.yuv|797/653|1442/1022"
 
     # 1080p 422p 8-bit - 3.0 BPP Thread Scaling
-    "1080p60_422p8|1920|1080|8|yuv422|60|3.0|1|encoder_tests/touchdown_1080p_yuv422p_8_bit_60_frames.yuv|127|253"
-    "1080p60_422p8|1920|1080|8|yuv422|60|3.0|8|encoder_tests/touchdown_1080p_yuv422p_8_bit_60_frames.yuv|750|1229"
+    "1080p60_422p8|1920|1080|8|yuv422|60|3.0|1|encoder_tests/touchdown_1080p_yuv422p_8_bit_60_frames.yuv|127/102|253/185"
+    "1080p60_422p8|1920|1080|8|yuv422|60|3.0|8|encoder_tests/touchdown_1080p_yuv422p_8_bit_60_frames.yuv|750/608|1229/917"
 
     # 1080p 422p 10-bit - 3.0 BPP - MSB-aligned input/output.
-    "1080p60_422p10_msb|1920|1080|10|yuv422|60|3.0|8|encoder_tests/touchdown_1080p_yuv422p_10_bit_le_60_frames.yuv|722|1106|--input-msb-aligned 1|--output-msb-aligned 1"
+    "1080p60_422p10_msb|1920|1080|10|yuv422|60|3.0|8|encoder_tests/touchdown_1080p_yuv422p_10_bit_le_60_frames.yuv|722/598|1106/845|--input-msb-aligned 1|--output-msb-aligned 1"
 
     # 1080p planar RGB (3-component, unsubsampled) 8-bit - 4.0 BPP Thread Scaling, encoder-side
     # reversible colour transform enabled (--color-transform 1, RCT, Cpih=1). Requires
     # --colour-format rgb and --profile latency (already the default). The decoder
     # applies the inverse RCT per precinct in the --lp slice workers, so decode scales with
     # threads like non-RCT decode.
-    "1080p60_rgb8_rct|1920|1080|8|rgb|60|4.0|1|SYNTH:yuv444|105|192|--color-transform 1 --profile latency"
-    "1080p60_rgb8_rct|1920|1080|8|rgb|60|4.0|8|SYNTH:yuv444|591|909|--color-transform 1 --profile latency"
+    "1080p60_rgb8_rct|1920|1080|8|rgb|60|4.0|1|SYNTH:yuv444|105/86|192/144|--color-transform 1 --profile latency"
+    "1080p60_rgb8_rct|1920|1080|8|rgb|60|4.0|8|SYNTH:yuv444|591/491|909/671|--color-transform 1 --profile latency"
 
     # 1080p 422p 10-bit true lossless (--lossless 1, Fq=0) Thread Scaling. --bpp is passed but
     # ignored by the encoder in this mode (kept only for CSV-column consistency with the other
@@ -220,20 +224,20 @@ MATRIX=(
     # 2.4 GiB peak already tolerated for the yuva444p8 (bpp=5.0) row above, so the ramdisk does
     # not need to grow.
     # Baselines calibrated on the CI runner (jpeg-runner-1).
-    "1080p60_422p10_lossless|1920|1080|10|yuv422|60|3.0|1|encoder_tests/touchdown_1080p_yuv422p_10_bit_le_60_frames.yuv|125|174|--rc 0 --lossless 1||200"
-    "1080p60_422p10_lossless|1920|1080|10|yuv422|60|3.0|8|encoder_tests/touchdown_1080p_yuv422p_10_bit_le_60_frames.yuv|699|858|--rc 0 --lossless 1||200"
+    "1080p60_422p10_lossless|1920|1080|10|yuv422|60|3.0|1|encoder_tests/touchdown_1080p_yuv422p_10_bit_le_60_frames.yuv|125/102|174/151|--rc 0 --lossless 1||200"
+    "1080p60_422p10_lossless|1920|1080|10|yuv422|60|3.0|8|encoder_tests/touchdown_1080p_yuv422p_10_bit_le_60_frames.yuv|699/587|858/738|--rc 0 --lossless 1||200"
 
     # 1080p V210 (packed 10-bit 4:2:2) - 3.0 BPP Thread Scaling: exercises V210 unpack on encode
     # and fused/packed V210 output on decode.
     # Baselines calibrated on the CI runner (jpeg-runner-1, median of 5 runs).
-    "1080p60_422p10_v210|1920|1080|10|v210|60|3.0|1|SYNTH:v210|116|243||--output-format v210"
-    "1080p60_422p10_v210|1920|1080|10|v210|60|3.0|8|SYNTH:v210|684|1147||--output-format v210"
+    "1080p60_422p10_v210|1920|1080|10|v210|60|3.0|1|SYNTH:v210|116/94|243/172||--output-format v210"
+    "1080p60_422p10_v210|1920|1080|10|v210|60|3.0|8|SYNTH:v210|684/558|1147/801||--output-format v210"
 
     # 1080p 422p 10-bit - 3.0 BPP with sign sub-packet coding (Fs=1, --coding-signs 2): exercises
     # sign-aware rate control/packing on encode and unpack_sign (AVX2+BMI2 PDEP / AVX-512BW) on decode.
     # Baselines calibrated on the CI runner (jpeg-runner-1, median of 5 runs).
-    "1080p60_422p10_signs|1920|1080|10|yuv422|60|3.0|1|encoder_tests/touchdown_1080p_yuv422p_10_bit_le_60_frames.yuv|42|208|--coding-signs 2"
-    "1080p60_422p10_signs|1920|1080|10|yuv422|60|3.0|8|encoder_tests/touchdown_1080p_yuv422p_10_bit_le_60_frames.yuv|248|1001|--coding-signs 2"
+    "1080p60_422p10_signs|1920|1080|10|yuv422|60|3.0|1|encoder_tests/touchdown_1080p_yuv422p_10_bit_le_60_frames.yuv|42/38|208/157|--coding-signs 2"
+    "1080p60_422p10_signs|1920|1080|10|yuv422|60|3.0|8|encoder_tests/touchdown_1080p_yuv422p_10_bit_le_60_frames.yuv|248/229|1001/774|--coding-signs 2"
 )
 
 # run_measured cmd...: single run, prints parsed FPS (empty if unparseable or if the command
@@ -258,6 +262,23 @@ function run_measured() {
     echo "$fps"
 }
 
+# select_baseline spec asm_level: extracts the baseline for asm_level from "avx512/avx2" (or a
+# single "avx512" value, where avx2 returns "N/A" until calibrated).
+function select_baseline() {
+    local spec="$1" asm="$2"
+    case "$asm" in
+        avx512) echo "${spec%%/*}" ;;
+        avx2)
+            if [[ "$spec" == */* ]]; then
+                echo "${spec#*/}"
+            else
+                echo "N/A"
+            fi
+            ;;
+        *) echo "${spec%%/*}" ;; # sse/c: informational only (ENFORCE=0)
+    esac
+}
+
 # check_result label fps baseline_fps [enforce=1]: sets $STATUS/$PERCENT; sets SCRIPT_FAILED=1
 # on failure only when enforce=1 - otherwise STATUS is always INFO and SCRIPT_FAILED is untouched.
 function check_result() {
@@ -271,7 +292,7 @@ function check_result() {
         else
             STATUS="INFO"
         fi
-        echo "${STATUS}: $label - missing baseline FPS target in MATRIX"
+        echo "${STATUS}: $label -> ${measured_fps:-N/A} FPS - missing baseline FPS target in MATRIX"
         return
     fi
 
@@ -316,7 +337,9 @@ MATRIX_TOTAL=${#MATRIX[@]}
 MATRIX_INDEX=0
 for test_case in "${MATRIX[@]}"; do
     MATRIX_INDEX=$((MATRIX_INDEX + 1))
-    IFS='|' read -r name w h depth fmt framerate bpp threads file baseline_enc_fps baseline_dec_fps extra_enc_args extra_dec_args frames_override <<< "$test_case"
+    IFS='|' read -r name w h depth fmt framerate bpp threads file baseline_enc_spec baseline_dec_spec extra_enc_args extra_dec_args frames_override <<< "$test_case"
+    baseline_enc_fps=$(select_baseline "$baseline_enc_spec" "$ASM_LEVEL")
+    baseline_dec_fps=$(select_baseline "$baseline_dec_spec" "$ASM_LEVEL")
     frames="${frames_override:-$FRAMES}"
     echo "$MATRIX_INDEX/$MATRIX_TOTAL:"
 

@@ -14,7 +14,7 @@ not describe any particular deployment.
 | `runs-on` | Used by |
 | -- | -- |
 | `['self-hosted', 'linux', 'x64', 'jpeg-xs']` | Linux library build, unit, conformance, fuzzing, OOMify, sanitizer, GStreamer plugin build/test and FFmpeg plugin test jobs |
-| `['self-hosted', 'linux', 'x64', 'performance']` | Performance jobs only (`base_build.yaml` `performance-tests`, `gstreamer_plugin_build.yaml` `gstreamer-performance-tests`, `ffmpeg_plugin_build.yaml` `ffmpeg-9-0-performance-tests`) |
+| `['self-hosted', 'linux', 'x64', 'performance']` | Performance jobs only (`base_build.yaml` `performance-tests-avx512` and `performance-tests-avx2`, `gstreamer_plugin_build.yaml` `gstreamer-performance-tests`, `ffmpeg_plugin_build.yaml` `ffmpeg-9-0-performance-tests`) |
 
 The FFmpeg plugin's source fetch, library and Linux build jobs, the `changes` path-filter jobs, the sanitizer `gate` job
 and all Windows jobs run on GitHub-hosted runners.
