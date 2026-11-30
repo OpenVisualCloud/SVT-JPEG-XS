@@ -193,6 +193,20 @@ for ((rgb_f = 0; rgb_f < rgb_frames; rgb_f++)); do
     done
 done
 
+#No pre-baked V210 (packed 10-bit 4:2:2) sample file exists in $path_correct. Synthesize a 5-frame
+#bit-exact V210 fixture on the fly from the real 10-bit 4:2:2 touchdown sample by encoding lossless
+#and decoding with --output-format v210. Skip during 'num' test-count-only mode.
+v210_w=1920
+v210_h=1080
+v210_frames=5
+v210_synth="$tmp_dir/synth_touchdown_1080p_v210_5_frames.v210"
+if ((!($range_min == 0 && $range_min == $range_max))); then
+    v210_prep_jxs="$tmp_dir/v210_prep_lossless.jxs"
+    run_cmd "$exec_enc_rel -i $path_correct/touchdown_1080p_yuv422p_10_bit_le_60_frames.yuv -w $v210_w -h $v210_h --input-depth 10 --colour-format yuv422 --bpp 3 --decomp_v 2 --decomp_h 5 --coding-sigf 1 --coding-vpred 0 --rc 0 --lossless 1 -n $v210_frames --asm max --lp 7 --profile latency --packetization-mode 0 -b $v210_prep_jxs"
+    run_cmd "$exec_dec -i $v210_prep_jxs -o $v210_synth --output-format v210 --asm max --lp 7"
+    rm -f "$v210_prep_jxs"
+fi
+
 #RUN different RC parameters Release/Debug/ ASM_C/ASM_MAX compare Parameters (1:asm) (2:lp number)
 function test_rate_control {
     asm=${SANITIZER_ASM:-$1}
@@ -739,6 +753,83 @@ function test_color_transform {
     test_enc_rgb_synth 5 IGNORE "-w $rgb_w -h $rgb_h --input-depth 8 --colour-format rgbp   --bpp 3 --decomp_v 2 --decomp_h 5 --rc 0 -n $rgb_frames --color-transform 1 --asm $asm --lp $lp --profile $cpu_profile --packetization-mode $packetization_mode"
 }
 
+#(1:expected error code) (2:expected md5 or IGNORE) (3:"all other parameters to encoder")
+#Independent of test_enc/$path_correct - always encodes the self-generated $v210_synth file.
+function test_enc_v210_synth {
+    exit_code=$1
+    md5=$2
+    encoder_parameters=$3
+
+    common_lib_update_test_id_run_return_1_to_ignore
+    ignore=$?
+    if [ $ignore -ne 0 ]; then
+        return
+    fi
+
+    bin_name="${test_id_print}_v210_synth"
+    bin_path="$tmp_dir/$bin_name.jxs"
+    out_v210_path="$tmp_dir/$bin_name.v210"
+
+    cmd="$valgrind$exec_enc -i $v210_synth -b $bin_path $encoder_parameters"
+    echo "run command: $cmd"
+    run_cmd "$cmd"
+    ret=$?
+    if [ $ret -ne $exit_code ]; then
+        echo "FAIL Invalid error code: $ret expected: $exit_code"
+        error=1
+        end
+    fi
+
+    if [ $ret -eq 0 ]; then
+        cmd="$exec_dec -i $bin_path -o $out_v210_path --output-format v210"
+        echo "run command: $cmd"
+        run_cmd "$cmd"
+        ret=$?
+        if [ $ret -ne 0 ]; then
+            echo "FAIL Can not decode bitstream to V210, error code: $ret"
+            error=1
+            end
+        fi
+    fi
+
+    if [ "$md5" = "IGNORE" ]; then
+        echo "IGNORE TEST OUTPUT"
+    else
+        echo -n "Test MD5 Expect: $md5 "
+        md5_t=`md5sum ${bin_path} | awk '{ print $1 }'`
+        if [ "$md5" = "$md5_t" ]; then
+            echo "OK"
+        else
+            echo "FAIL get $md5_t"
+            error=1
+            end
+        fi
+    fi
+}
+
+#RUN V210 (packed 10-bit 4:2:2) input smoke test Parameters (1:asm) (2:lp) (3:profile) (4:packetization-mode)
+function test_v210 {
+    asm=${SANITIZER_ASM:-$1}
+    lp=$2
+    cpu_profile=$3
+    packetization_mode=$4
+
+    if [ "$cpu_profile" = "cpu" ]; then
+#       V210 is unpacked per-slice in the Low latency threading model only - rejected under cpu
+        test_enc_v210_synth 5 IGNORE "-w $v210_w -h $v210_h --input-depth 10 --colour-format v210 --bpp 3 --decomp_v 2 --decomp_h 5 --coding-sigf 1 --coding-vpred 0 --rc 0 -n $v210_frames --asm $asm --lp $lp --profile $cpu_profile --packetization-mode $packetization_mode"
+    else
+#       Must produce the exact same codestreams as planar yuv422 10-bit (pinned MD5s match test_rate_control above)
+        test_enc_v210_synth 0 dccd4212705d1a68a8ec36bf4b289586 "-w $v210_w -h $v210_h --input-depth 10 --colour-format v210 --bpp 3 --decomp_v 2 --decomp_h 5 --coding-sigf 1 --coding-vpred 0 --rc 0 -n $v210_frames --asm $asm --lp $lp --profile $cpu_profile --packetization-mode $packetization_mode"
+        test_enc_v210_synth 0 8608e592744520f0349a28323c89fcc4 "-w $v210_w -h $v210_h --input-depth 10 --colour-format v210 --bpp 4 --decomp_v 1 --decomp_h 4 --coding-sigf 1 --coding-vpred 0 --rc 0 -n $v210_frames --asm $asm --lp $lp --profile $cpu_profile --packetization-mode $packetization_mode"
+        test_enc_v210_synth 0 7cebf20621c5df073f4d87ea0c7d3b94 "-w $v210_w -h $v210_h --input-depth 10 --colour-format v210 --bpp 3 --decomp_v 0 --decomp_h 5 --coding-sigf 1 --coding-vpred 0 --rc 0 -n $v210_frames --asm $asm --lp $lp --profile $cpu_profile --packetization-mode $packetization_mode"
+
+#       Rejected parameter combinations: bit depth != 10, MSB-aligned input, odd width
+        test_enc_v210_synth 5 IGNORE "-w $v210_w -h $v210_h --input-depth 8  --colour-format v210 --bpp 3 --rc 0 -n 1 --asm $asm --lp $lp --profile $cpu_profile --packetization-mode $packetization_mode"
+        test_enc_v210_synth 5 IGNORE "-w $v210_w -h $v210_h --input-depth 10 --colour-format v210 --bpp 3 --rc 0 -n 1 --input-msb-aligned 1 --asm $asm --lp $lp --profile $cpu_profile --packetization-mode $packetization_mode"
+        test_enc_v210_synth 5 IGNORE "-w $((v210_w + 1)) -h $v210_h --input-depth 10 --colour-format v210 --bpp 3 --rc 0 -n 1 --asm $asm --lp $lp --profile $cpu_profile --packetization-mode $packetization_mode"
+    fi
+}
+
 function test_uncommon_resolution {
     asm=${SANITIZER_ASM:-$1}
     lp=$2
@@ -1185,6 +1276,13 @@ echo "Test --color-transform (encoder-side forward RCT, Cpih=1)"
 [[ $run_fast -eq 0 ]] && test_color_transform avx2 5 cpu 0
                          test_color_transform max 7 latency 0
                          test_color_transform max 7 latency 1
+
+echo "Test V210 (packed 10-bit 4:2:2) input"
+[[ $run_fast -eq 0 ]] && test_v210 c 10 latency 0
+[[ $run_fast -eq 0 ]] && test_v210 avx2 5 cpu 0
+                         test_v210 avx2 5 latency 0
+                         test_v210 max 7 latency 0
+                         test_v210 max 7 latency 1
 
 #echo RUN DEBUG TEST C
 #exec_enc=$exec_enc_dbg
