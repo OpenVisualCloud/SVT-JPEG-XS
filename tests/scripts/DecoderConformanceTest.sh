@@ -122,6 +122,65 @@ function test_msb_aligned_output {
     test_msb_dec 2 d41d8cd98f00b204e9800998ecf8427e "--output-msb-aligned 255"
 }
 
+#RUN --output-format v210 tests on the self-generated 10-bit 4:2:2 bitstream (bitstream_msb_prep)
+#and verify rejection on incompatible flags and non-10-bit-4:2:2 streams.
+#Parameters (1:asm) (2:lp number) (3:packetization mode)
+function test_v210_output {
+    PARAM_ASM=$1
+    PARAM_LP_NUM=$2
+    PARAM_PACKETIZATION=$3
+
+    #(1:expect exit code) (2:input bitstream) (3:expected md5, or IGNORE) (4:extra decoder params)
+    function test_v210_dec {
+        exit_code=$1
+        in_bitstream=$2
+        md5=$3
+        params=$4
+        v210_tmp="./$tmp_dir/v210_prep_out.v210"
+
+        common_lib_update_test_id_run_return_1_to_ignore
+        ignore=$?
+        if [ $ignore -ne 0 ]; then
+            return
+        fi
+
+        cmd="$valgrind$exec_dec -i $in_bitstream -o $v210_tmp --lp $PARAM_LP_NUM --asm ${SANITIZER_ASM:-$PARAM_ASM} --packetization-mode $PARAM_PACKETIZATION "$params
+        echo "run command: $cmd"
+        run_cmd "$cmd"
+
+        ret=$?
+        if [ $ret -ne $exit_code ]; then
+            echo "FAIL Invalid error code: $ret expected: $exit_code"
+            error=1
+            end
+        fi
+
+        if [ "$md5" = "IGNORE" ]; then
+            echo "IGNORE TEST OUTPUT"
+        else
+            echo -n "Test MD5 Expect: $md5 "
+            md5_t=`md5sum ${v210_tmp} | awk '{ print $1 }'`
+            if [ "$md5" = "$md5_t" ]; then
+                echo "OK"
+            else
+                echo "FAIL get $md5_t"
+                error=1
+                end
+            fi
+        fi
+    }
+
+    #V210 full resolution, proxy 1/2 (960x540), and explicit planar output on 10-bit 4:2:2 bitstream
+    test_v210_dec 0 "$bitstream_msb_prep" 5c4cc08d99fd2e07ba89535c976588fc "--output-format v210"
+    test_v210_dec 0 "$bitstream_msb_prep" 88d636c4777ec66094730e327c8e94d3 "--output-format v210 --proxy-mode 1"
+    test_v210_dec 0 "$bitstream_msb_prep" f48a73066e7a78d0207d3419b37097f4 "--output-format planar"
+
+    #Rejected: V210 + MSB-aligned, unrecognized output format, and V210 on non-10-bit-4:2:2 stream (8-bit yuva422)
+    test_v210_dec 2 "$bitstream_msb_prep"     d41d8cd98f00b204e9800998ecf8427e "--output-format v210 --output-msb-aligned 1"
+    test_v210_dec 2 "$bitstream_msb_prep"     d41d8cd98f00b204e9800998ecf8427e "--output-format invalid"
+    test_v210_dec 2 "$bitstream_yuva422_prep" d41d8cd98f00b204e9800998ecf8427e "--output-format v210"
+}
+
 #Prep a true-lossless (Fq=0) bitstream from a real 10bit sample, to round-trip-verify the decoder
 #reproduces it bit-exact (not just within tolerance, unlike the alpha/444 synth tests below).
 lossless_prep_frames=5
@@ -395,6 +454,11 @@ echo Test output_bit_depth_msb_aligned
 [[ $run_fast -eq 0 ]] && test_msb_aligned_output c 10 0
                          test_msb_aligned_output avx2 20 0
                          test_msb_aligned_output max 1 1
+
+echo "Test --output-format v210"
+[[ $run_fast -eq 0 ]] && test_v210_output c 10 0
+                         test_v210_output avx2 20 0
+                         test_v210_output max 1 1
 
 echo "Test true-lossless (Fq=0) decode round-trip"
 #packetization-mode 1 against a lossless bitstream used to hang (the decoder's packetization-mode

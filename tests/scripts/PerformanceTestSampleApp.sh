@@ -95,6 +95,7 @@ RAMDISK_JXS=$(mktemp --suffix=.jxs "$RUN_DIR/test_stream_XXXXXX")
 SYNTH_YUVA422="$(mktemp --suffix=.yuv "$RUN_DIR/synth_yuva422_XXXXXX")"
 SYNTH_YUVA444="$(mktemp --suffix=.yuv "$RUN_DIR/synth_yuva444_XXXXXX")"
 SYNTH_YUV444="$(mktemp --suffix=.yuv "$RUN_DIR/synth_yuv444_XXXXXX")"
+SYNTH_V210="$(mktemp --suffix=.v210 "$RUN_DIR/synth_v210_XXXXXX")"
 echo "mktemp scratch files created on ramdisk"
 
 # No real 4-component (alpha) sample YUV exists in $SAMPLES_DIR. Synthesize small multi-frame
@@ -130,6 +131,23 @@ if [ -f "$SYNTH_SRC" ]; then
     fi
 fi
 echo "synth YUVA files ready"
+
+# No pre-baked V210 (packed 10-bit 4:2:2) sample exists in $SAMPLES_DIR. Synthesize a 5-frame
+# bit-exact V210 input on the ramdisk from touchdown 10-bit 4:2:2 (~27 MiB) via lossless encode
+# and V210 decode; the app rewinds/loops it to satisfy -n $FRAMES.
+SYNTH_V210_SRC="$SAMPLES_DIR/encoder_tests/touchdown_1080p_yuv422p_10_bit_le_60_frames.yuv"
+if [ -f "$SYNTH_V210_SRC" ]; then
+    SYNTH_V210_JXS="$(mktemp --suffix=.jxs "$RUN_DIR/synth_v210_prep_XXXXXX")"
+    "$ENC_APP" -i "$SYNTH_V210_SRC" -w 1920 -h 1080 --input-depth 10 --colour-format yuv422 \
+        --bpp 3 --rc 0 --lossless 1 -n 5 --lp 8 --asm "$ASM_LEVEL" -b "$SYNTH_V210_JXS" >/dev/null 2>&1
+    "$DEC_APP" -i "$SYNTH_V210_JXS" -o "$SYNTH_V210" --output-format v210 --lp 8 --asm "$ASM_LEVEL" >/dev/null 2>&1
+    rm -f "$SYNTH_V210_JXS"
+    if [ ! -s "$SYNTH_V210" ]; then
+        echo "ERROR: synthesis of V210 input file failed — check ramdisk space: $(df -h "$RUN_DIR" | awk 'NR==2')"
+        exit 1
+    fi
+fi
+echo "synth V210 file ready"
 
 # Ensure the CSV header matches the current schema. TestCase is the matching MATRIX line below.
 # A stale header left over from before AsmLevel existed would otherwise get new rows appended
@@ -204,6 +222,18 @@ MATRIX=(
     # Baselines calibrated on the CI runner (jpeg-runner-1).
     "1080p60_422p10_lossless|1920|1080|10|yuv422|60|3.0|1|encoder_tests/touchdown_1080p_yuv422p_10_bit_le_60_frames.yuv|125|174|--rc 0 --lossless 1||200"
     "1080p60_422p10_lossless|1920|1080|10|yuv422|60|3.0|8|encoder_tests/touchdown_1080p_yuv422p_10_bit_le_60_frames.yuv|699|858|--rc 0 --lossless 1||200"
+
+    # 1080p V210 (packed 10-bit 4:2:2) - 3.0 BPP Thread Scaling: exercises V210 unpack on encode
+    # and fused/packed V210 output on decode.
+    # Baselines calibrated on the CI runner (jpeg-runner-1, median of 5 runs).
+    "1080p60_422p10_v210|1920|1080|10|v210|60|3.0|1|SYNTH:v210|116|243||--output-format v210"
+    "1080p60_422p10_v210|1920|1080|10|v210|60|3.0|8|SYNTH:v210|684|1147||--output-format v210"
+
+    # 1080p 422p 10-bit - 3.0 BPP with sign sub-packet coding (Fs=1, --coding-signs 2): exercises
+    # sign-aware rate control/packing on encode and unpack_sign (AVX2+BMI2 PDEP / AVX-512BW) on decode.
+    # Baselines calibrated on the CI runner (jpeg-runner-1, median of 5 runs).
+    "1080p60_422p10_signs|1920|1080|10|yuv422|60|3.0|1|encoder_tests/touchdown_1080p_yuv422p_10_bit_le_60_frames.yuv|42|208|--coding-signs 2"
+    "1080p60_422p10_signs|1920|1080|10|yuv422|60|3.0|8|encoder_tests/touchdown_1080p_yuv422p_10_bit_le_60_frames.yuv|248|1001|--coding-signs 2"
 )
 
 # run_measured cmd...: single run, prints parsed FPS (empty if unparseable or if the command
@@ -294,6 +324,7 @@ for test_case in "${MATRIX[@]}"; do
         SYNTH:yuva422) source_path="$SYNTH_YUVA422" ;;
         SYNTH:yuva444) source_path="$SYNTH_YUVA444" ;;
         SYNTH:yuv444) source_path="$SYNTH_YUV444" ;;
+        SYNTH:v210) source_path="$SYNTH_V210" ;;
         *) source_path="$SAMPLES_DIR/$file" ;;
     esac
 
