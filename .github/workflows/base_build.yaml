@@ -282,7 +282,8 @@ jobs:
 
   # Runs on the dedicated 'performance' runner, so it is never measured alongside the build/test
   # jobs above. Still runs if a test job failed, as long as linux-build itself succeeded.
-  performance-tests:
+  # Split by ISA tier (avx512 / avx2) so either tier can be re-run independently on failure.
+  performance-tests-avx512:
     needs: [linux-build, linux-unit-tests-release, linux-unit-tests-debug, linux-unit-tests-valgrind, linux-conformance-tests]
     if: ${{ always() && needs.linux-build.result == 'success' }}
     runs-on: ['self-hosted', 'linux', 'x64', 'performance']
@@ -314,19 +315,19 @@ jobs:
         with:
           name: ${{ needs.linux-build.outputs.artifact_name }}
 
-      - name: 'Run: SvtJpegxsEncApp/SvtJpegxsDecApp performance'
+      - name: 'Run: SvtJpegxsEncApp/SvtJpegxsDecApp performance (avx512)'
         working-directory: tests/scripts
         run: |
           chmod +x "${{ github.workspace }}/Bin/Release/"*
           export LD_LIBRARY_PATH="${{ github.workspace }}/Bin/Release${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-          ./PerformanceTestSampleApp.sh "${{ env.INPUT_FILES_PATH }}" 2>&1 | tee sample_app_performance.log
+          ./PerformanceTestSampleApp.sh "${{ env.INPUT_FILES_PATH }}" avx512 2>&1 | tee sample_app_performance_avx512.log
 
-      - name: 'Publish: sample app performance summary'
+      - name: 'Publish: sample app performance summary (avx512)'
         if: always()
         working-directory: tests/scripts
         run: |
           {
-            echo "## SVT-JPEG-XS Sample App Performance Results"
+            echo "## SVT-JPEG-XS Sample App Performance Results (avx512)"
             echo ""
             if [ ! -f svt_app_results.csv ]; then
               echo "> ⚠️ Results CSV not found — the test may not have produced output."
@@ -356,15 +357,99 @@ jobs:
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: "Archive: upload performance results"
+      - name: "Archive: upload performance results (avx512)"
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: sample-app-performance-results-${{ github.run_number }}
+          name: sample-app-performance-results-avx512-${{ github.run_number }}
           retention-days: 90
           path: |
             tests/scripts/svt_app_results.csv
-            tests/scripts/sample_app_performance.log
+            tests/scripts/sample_app_performance_avx512.log
+
+  performance-tests-avx2:
+    needs: [linux-build, linux-unit-tests-release, linux-unit-tests-debug, linux-unit-tests-valgrind, linux-conformance-tests]
+    if: ${{ always() && needs.linux-build.result == 'success' }}
+    runs-on: ['self-hosted', 'linux', 'x64', 'performance']
+    timeout-minutes: 120
+    env:
+      INPUT_FILES_PATH: /opt/samples
+    steps:
+      - name: 'Harden Runner'
+        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        with:
+          egress-policy: audit
+
+      - name: 'Verify host toolchain'
+        run: |
+          missing=()
+          for t in cmake nasm make gcc g++ pkg-config ninja valgrind numactl flex bison clang; do
+            command -v "$t" >/dev/null 2>&1 || missing+=("$t")
+          done
+          if ((${#missing[@]})); then
+            echo "::error::Runner is missing: ${missing[*]} — see documentation/ci-cd/self-hosted-runner-setup.md"
+            exit 1
+          fi
+
+      - name: 'Checkout repository'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: 'Setup: Download build artifacts'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.linux-build.outputs.artifact_name }}
+
+      - name: 'Run: SvtJpegxsEncApp/SvtJpegxsDecApp performance (avx2)'
+        working-directory: tests/scripts
+        run: |
+          chmod +x "${{ github.workspace }}/Bin/Release/"*
+          export LD_LIBRARY_PATH="${{ github.workspace }}/Bin/Release${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          ./PerformanceTestSampleApp.sh "${{ env.INPUT_FILES_PATH }}" avx2 2>&1 | tee sample_app_performance_avx2.log
+
+      - name: 'Publish: sample app performance summary (avx2)'
+        if: always()
+        working-directory: tests/scripts
+        run: |
+          {
+            echo "## SVT-JPEG-XS Sample App Performance Results (avx2)"
+            echo ""
+            if [ ! -f svt_app_results.csv ]; then
+              echo "> ⚠️ Results CSV not found — the test may not have produced output."
+            else
+              echo "| Op | Resolution / Config | Result FPS | Baseline FPS | % of Target | Status |"
+              echo "|----|---------------------|-----------|--------------|-------------|--------|"
+              awk -F',' '
+                NR == 1 { next }
+                {
+                  op=$1; tc=$2; status=$NF; pct=$(NF-1); target=$(NF-2); result=$(NF-3)
+                  n=split(tc, a, "|")
+                  label = (n > 7) ? a[1] " bpp=" a[7] " t=" a[8] : tc
+                  icon = (status == "PASS") ? "✅" : "❌"
+                  printf "| %s | %s | %s | %s | %s%% | %s %s |\n", op, label, result, target, pct, icon, status
+                  if (status == "PASS") pass++; else fail++
+                }
+                END {
+                  print ""
+                  if (fail+pass == 0)
+                    print "_No test results found in CSV._"
+                  else if (fail == 0)
+                    print "**Result: ✅ All " pass " tests passed**"
+                  else
+                    print "**Result: ❌ " fail " test(s) failed, " pass " passed**"
+                }
+              ' svt_app_results.csv
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: "Archive: upload performance results (avx2)"
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sample-app-performance-results-avx2-${{ github.run_number }}
+          retention-days: 90
+          path: |
+            tests/scripts/svt_app_results.csv
+            tests/scripts/sample_app_performance_avx2.log
 
   windows-build:
     needs: changes
