@@ -35,7 +35,8 @@ typedef struct PictureControlSet {
     uint32_t bitstream_release_offset;
 
     /* Real (unpadded) byte count per slice, indexed by slice_idx. lossless_enable only:
-       populated as each slice's PackOutput arrives, consumed by the compaction pass. */
+       written directly by PackStageProcess workers to their disjoint slice_idx slots before
+       posting PackOutput, and consumed by FinalStageProcess once all slices arrive. */
     uint32_t *slice_real_bytes_arr;
 } PictureControlSet;
 

@@ -100,7 +100,9 @@ stage process.
 Before a picture enters the pipeline, `init_stage_kernel()` (InitStageProcess.c) waits on the `sync_output_ringbuffer_left`
 condition variable until the final stage reorder ring buffer has a free entry, which bounds the number of pictures in
 flight. `pre_rc_send_frame_to_pack_slices()` (PreRcStageProcess.c) then copies the precomputed picture header into the
-output bitstream and posts one `PackInput_t` per slice to the pack stage. Each slice gets its byte budget
+output bitstream and posts `PackInput_t` tasks to the pack stage (one slice per task by default, or batches of up to 4
+consecutive slices in Low latency frame mode when `slice_packetization_mode` is 0 and the picture has at least 8 slices).
+Each slice gets its byte budget
 (`slice_budget_bytes`) and a fixed output window (`out_bytes_begin`..`out_bytes_end`) taken from `slice_sizes[]`, which
 `svt_jpeg_xs_encoder_init()` computes once from Lcod by splitting the precinct budget proportionally to the number of
 precincts per slice. The window of the last slice also reserves room for the end of codestream marker. Every slice writes
@@ -121,8 +123,9 @@ components of YUV420 with vertical decomposition 1) are not sent to the DWT stag
 
 ### Pack Stage
 
-`pack_stage_kernel()` (PackStageProcess.c) takes one `PackInput_t` (one slice) at a time and processes all precincts of
-that slice. More than one slice can be processed simultaneously. For rate control modes 0 and 1 the precincts are
+`pack_stage_kernel()` (PackStageProcess.c) takes one `PackInput_t` (one slice, or a batch of up to 4 consecutive slices in
+Low latency frame mode) at a time and processes all precincts of each slice in order. More than one slice can be processed
+simultaneously. For rate control modes 0 and 1 the precincts are
 processed one after another by `process_precinct()` (Figure 5). For rate control modes 2 and 3 `process_slice()` runs
 separate loops over the whole slice, see [Rate Control Modes](#rate-control-modes). Precinct processing is described in
 details in the encoder algorithms section.
@@ -230,21 +233,27 @@ vertical decomposition, YUV420 requires vertical decomposition 1 or 2, and `slic
 2^(vertical decomposition) (`encoder_init_configuration()`).
 
 Before the wavelet transform, input samples are converted by `nlt_input_scaling_line()` (NltEnc.c), see
-[Input Sample Scaling](#input-sample-scaling).
+[Input Sample Scaling](#input-sample-scaling). For interior planar precincts with vertical decomposition 2, linear input
+scaling (`Tnlt = 0`), and no RCT, `precinct_component_calculate_dwt_V2()` fuses linear input scaling directly into the
+first vertical 5/3 lifting step (`transform_V2_Hx_precinct_input()`) on SIMD targets, avoiding intermediate scaled line
+buffers.
 
 When the reversible colour transform is enabled (RCT, ISO/IEC 21122-1 Table F.2, signalled as Cpih=1), a forward decorrelation
 step is applied to planar R, G, B samples (`COLOUR_FORMAT_PLANAR_RGB`) immediately before the wavelet transform, mirroring
-the decoder's inverse RCT step. `mct_forward_rct_prepass_planar()` (GcStageProcess.c) first applies the NLT input
-scaling to the R, G and B lines and then `forward_rct_line()`, and caches the transformed lines for the following DWT
-calls. This is only available in the Low latency threading model and only for `COLOUR_FORMAT_PLANAR_RGB` input,
-`COLOUR_FORMAT_PLANAR_RGBA` and packed input are rejected. Lossless coding with RCT is rejected for bit depths above 12,
-because the RCT grows the coefficient magnitude and the 15-bit coefficient storage has no margin left.
+the decoder's inverse RCT step. `mct_forward_rct_prepass_planar()` (GcStageProcess.c) applies the NLT input scaling and
+forward RCT (fused into `linear_input_scaling_rct_8bit()` for 8-bit linear inputs, or `nlt_input_scaling_line()` followed
+by `forward_rct_line()` otherwise) and caches the transformed lines for the following DWT calls. This is only available in
+the Low latency threading model and only for `COLOUR_FORMAT_PLANAR_RGB` input, `COLOUR_FORMAT_PLANAR_RGBA` and packed input
+are rejected. Lossless coding with RCT is rejected for bit depths above 12, because the RCT grows the coefficient magnitude
+and the 15-bit coefficient storage has no margin left.
 
 In the Low latency profile, since wavelet transformation runs across slice boundaries and slices are encoded independently,
 some precalculations are done to the first precinct in each slice to be used in the next precinct decomposition
 (`precinct_component_calculate_dwt_V1_precalculate_slice()` and `precinct_component_calculate_dwt_V2_precalculate_slice()`).
-This precalculation is only performed for components with vertical decomposition 1 or 2. In the Low CPU profile no
-precalculation is needed, because the DWT stage transforms each component as a whole.
+When the same pack thread processes consecutive slices of the same frame (for example inside a 4-slice batch), it detects
+that its per-component V1/V2 carry-over buffers already match `prec_idx` (`can_reuse_dwt_state`) and skips the redundant
+slice precalculation. This precalculation is only performed for components with vertical decomposition 1 or 2. In the Low
+CPU profile no precalculation is needed, because the DWT stage transforms each component as a whole.
 
 group coding stage has three steps:
 
@@ -294,8 +303,9 @@ guarded writer is used. Both give the same stream.
 #### GCLI unary codes
 
 With the zero prediction mode every GCLI above GTLI is written as a unary code, `vlc_put_unary_fast()` in the
-`pack_bitplane_count_*()` functions (PackPrecinct.c). The worst case of a line is 4 bytes per code
-(`VLC_UNARY_MAX_BYTES`).
+`pack_bitplane_count_*()` functions (PackPrecinct.c). On AVX2 and AVX-512, groups of 8 (or 16 for non-significance bands
+with `gtli > 0`, using unsigned saturating prefix sums) are combined in SIMD into a single `fbw_put()` call whenever their
+total length is at most 56 bits. The worst case of a line is 4 bytes per code (`VLC_UNARY_MAX_BYTES`).
 
 #### Group data
 
@@ -308,9 +318,10 @@ nibble j holds bit j of the 4 coefficients, the first one in the top bit.
 - With GFNI (`pack_data_groups_avx512_gfni()`, `pack_data_groups_avx2_gfni()`): 8 groups per 512-bit vector (4 per
   256-bit vector) are transposed at once. A byte shuffle puts the low bytes of the 4 coefficients before their high
   bytes, `GF2P8AFFINEQB` with the identity bytes transposes the 8x8 bit matrix of every group, and two byte shuffles put
-  the planes into nibble order. Truncation to GTLI, the sign nibble and the length are computed for all groups in the
-  vector; only the writer runs per non-empty group. The AVX2 kernel packs the last groups of a line, fewer than 4, with
-  `PDEP`.
+  the planes into nibble order. Truncation to GTLI (specialized at compile time for `gtli == 0` vs `gtli > 0`), the sign
+  nibble and the length are computed for all groups in the vector, and adjacent 8-, 4-, or 2-group bit words are merged in
+  SIMD into up to 56-bit `fbw_put()` calls to avoid stack spills. The AVX2 kernel packs the last groups of a line, fewer
+  than 4, with `PDEP`.
 
 `CPU_FLAGS` has no bit for GFNI, so the encoder RTCD asks the host directly (`host_has_gfni()`). The worst case of a line
 is 8 bytes per group (`PACK_GROUP_MAX_BYTES`).

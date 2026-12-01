@@ -536,8 +536,8 @@ static SvtJxsErrorType_t unpack_gclis_unary_scalar(bitstream_reader_t* bitstream
  * On a corrupt stream the line is redone from its start with the scalar reader
  * alone, so the output, the error and the reader state it leaves behind stay
  * exactly what they were before the fast path existed. */
-static SvtJxsErrorType_t unpack_gclis_unary(bitstream_reader_t* bitstream, uint8_t* out, uint32_t count, int8_t gtli,
-                                            int32_t* precinct_bits_left) {
+static INLINE SvtJxsErrorType_t unpack_gclis_unary(bitstream_reader_t* bitstream, uint8_t* out, uint32_t count, int8_t gtli,
+                                                   int32_t* precinct_bits_left) {
     /* No fast version: skip the indirect call and the reader state copy */
     if (unpack_gclis_unary_run == unpack_gclis_unary_run_c || *precinct_bits_left <= 0) {
         return unpack_gclis_unary_scalar(bitstream, out, count, gtli, precinct_bits_left);
@@ -685,6 +685,11 @@ SvtJxsErrorType_t unpack_precinct(bitstream_reader_t* bitstream, precinct_t* pre
     // Equivalent to: Table C.10 - Computation of the truncation position
     precinct_compute_truncation_light(pi, prec, quantization, refinement);
     packet_header_t pkt_header;
+    /* Fuse data unpack with deadzone dequantization and sign-magnitude conversion when signs are
+     * inline (hdr_Fs == 0) and deadzone quantization is active. Keep this condition strictly in
+     * sync with Decoder.c where the separate inv_precinct_calculate_data() pass is skipped. */
+    const int fuse_dq = (picture_header_dynamic->hdr_Fs == 0) && (picture_header_dynamic->hdr_Qpih == QUANT_TYPE_DEADZONE) &&
+        (unpack_data_dequant_inv_sign != NULL);
 
     for (uint32_t packet_idx = 0; packet_idx < pi->packets_num; packet_idx++) {
         /***************Packet header BEGIN****************/
@@ -884,15 +889,27 @@ SvtJxsErrorType_t unpack_precinct(bitstream_reader_t* bitstream, precinct_t* pre
             assert(ypos < MAX_BAND_LINES);
             if (ypos < prec->p_info->b_info[c][b].height) {
                 const int8_t gtli = prec->bands[c][b].gtli;
-                SvtJxsErrorType_t ret = unpack_data(bitstream,
-                                                    prec->bands[c][b].coeff_data + ypos * pi->components[c].bands[b].width,
-                                                    data_w,
-                                                    prec->bands[c][b].gcli_data + ypos * gcli_w,
-                                                    pi->coeff_group_size,
-                                                    gtli,
-                                                    picture_header_dynamic->hdr_Fs,
-                                                    &prec->bands[c][b].leftover_signs_to_read[ypos],
-                                                    &precinct_bits_left);
+                SvtJxsErrorType_t ret;
+                if (fuse_dq) {
+                    ret = unpack_data_dequant_inv_sign(bitstream,
+                                                       prec->bands[c][b].coeff_data + ypos * pi->components[c].bands[b].width,
+                                                       data_w,
+                                                       prec->bands[c][b].gcli_data + ypos * gcli_w,
+                                                       pi->coeff_group_size,
+                                                       gtli,
+                                                       &precinct_bits_left);
+                }
+                else {
+                    ret = unpack_data(bitstream,
+                                      prec->bands[c][b].coeff_data + ypos * pi->components[c].bands[b].width,
+                                      data_w,
+                                      prec->bands[c][b].gcli_data + ypos * gcli_w,
+                                      pi->coeff_group_size,
+                                      gtli,
+                                      picture_header_dynamic->hdr_Fs,
+                                      &prec->bands[c][b].leftover_signs_to_read[ypos],
+                                      &precinct_bits_left);
+                }
 
                 if (ret) {
                     if (verbose >= VERBOSE_ERRORS) {

@@ -96,7 +96,9 @@ passes the output buffer with each frame (`dec_input.image`). For each frame the
 1. takes a free decoder instance from the internal pool,
 2. waits for a free place in the output reorder ring buffer,
 3. parses the picture header,
-4. finds the size of each slice in the bitstream and posts one universal stage task per slice.
+4. finds the size of each slice in the bitstream and posts universal stage tasks (one slice per task by default, or batches
+   of up to 4 consecutive slices (`DEC_SLICE_BATCH_MAX`) in frame mode when `sync_slices_idwt` is active and the frame has
+   at least 8 slices, reducing queue overhead and enabling cross-slice IDWT state reuse).
 
 Figure 3 shows the default `packetization_mode = 0`, where the application sends whole frames. With
 `packetization_mode = 1` the application sends the bitstream in parts with `svt_jpeg_xs_decoder_send_packet()`. There is
@@ -111,12 +113,15 @@ Universal stage kernel is where the main decode modules are executed.
 This stage is slice based. It reads the slice header, loops over precincts to unpack precinct, inverse quantize it and
 inverse transform it. Precinct decoding is described in details in the decoder algorithms section.
 
-The reversible colour transform (RCT, Cpih=1) is applied per precinct, in the same stage as the IDWT. After the IDWT of
-a precinct, each finished line of components 0-2 is copied to a scratch buffer, the inverse RCT is applied there and the
-line is written to the output picture. The copy is needed because the IDWT line buffers are still read by the vertical
-IDWT of the next precinct. This needs components 0-2 to be wavelet transformed and to have the same size, decomposition
-levels and precinct height. RCT streams from the SVT-JPEGXS encoder always meet these conditions. The output components
-are R, G, B(, A), and the decoder reports such streams as `COLOUR_FORMAT_PLANAR_RGB` (`COLOUR_FORMAT_PLANAR_RGBA`).
+The reversible colour transform (RCT, Cpih=1) is applied per precinct, in the same stage as the IDWT. For interior V2
+precincts with linear output scaling (`Tnlt = 0`) on AVX2 and AVX-512, `new_transform_component_line_rct_output_V2()` fuses
+the vertical 5/3 IDWT, inverse RCT, and linear output scaling across components 0-2 directly into the output picture while
+updating the vertical IDWT carry-over rows (`out2`), avoiding an intermediate scratch copy. For V0/V1, boundary precincts,
+non-linear NLT, or targets without the fused kernel, each finished line of components 0-2 is copied to a scratch buffer, the
+inverse RCT is applied there and the line is written to the output picture (the copy preserves the IDWT line buffers read by
+the next precinct). Both paths require components 0-2 to be wavelet transformed and to have the same size, decomposition
+levels and precinct height. RCT streams from the SVT-JPEGXS encoder always meet these conditions. The output components are
+R, G, B(, A), and the decoder reports such streams as `COLOUR_FORMAT_PLANAR_RGB` (`COLOUR_FORMAT_PLANAR_RGBA`).
 
 ### Final Stage
 
@@ -134,8 +139,11 @@ for the IDWT. When there is more than one universal thread and a slice has more 
 threads calculate these lines themselves and no thread waits for another. The thread that decodes slice (s) reaches the
 boundary with slice (s+1) when its own precinct lines are done, and the thread that decodes slice (s+1) reaches it once
 it has unpacked its first 2 precinct lines (or its only line, if it is the last slice and has just one). Whichever of
-the two threads reaches the boundary second calculates the first 2 precinct lines of slice (s+1). Otherwise, for example
-when the slice height is 2 precinct lines or less, these lines are calculated in the final stage.
+the two threads reaches the boundary second calculates the first 2 precinct lines of slice (s+1). Each universal thread
+tracks the frame and precinct index held in its scratch IDWT buffers (`idwt_state_*`); when the same thread decodes
+consecutive slices of the same frame (for example inside a 4-slice batch), it continues directly across the boundary without
+rebuilding IDWT state via `transform_precinct_initialize()`. Otherwise, for example when the slice height is 2 precinct
+lines or less, these lines are calculated in the final stage.
 
 ## Thread wake-up (timed wait)
 
@@ -269,6 +277,22 @@ Inverse quantization type can be either uniform or deadzone.
 
 After dequantization the coefficient coding is changed from sign bit (most significant bit) + magnitude to two's
 complement (`inv_sign`).
+
+#### Group data unpack and fused deadzone dequantization
+
+On x86-64 hosts with BMI2 and POPCNT, group data unpacking skips empty groups via SIMD masks and accelerates the 4x16
+bit-plane transpose:
+
+- AVX2 + BMI2 + POPCNT (`unpack_data_avx2_bmi2()`): spreads each active group with 4 GPR `PEXT` instructions; on hosts
+  with GFNI (`unpack_data_avx2_gfni()`), dense 32-group chunks use branchless 256-bit VEX `VGF2P8AFFINEQB` 4-group
+  bit-transposes while sparse chunks fall back to `PEXT`.
+- AVX-512 + BMI2 + POPCNT + GFNI (`unpack_data_avx512_gfni()`): gathers and transposes up to 8 groups per step with
+  512-bit `VGF2P8AFFINEQB` when at least 3 of 8 groups are active, falling back to `PEXT` on sparse blocks.
+
+When signs are coded inline with the data (`Fs = 0`) and deadzone quantization is active (`Qpih = 0`), `unpack_precinct()`
+dispatches the fused `unpack_data_dequant_inv_sign()` kernel (`*_avx512_gfni`, `*_avx2_gfni`, or `*_avx2_bmi2`), performing
+deadzone dequantization and `inv_sign` while the unpacked coefficients are still in registers or L1 cache, and `Decoder.c`
+skips the separate `inv_precinct_calculate_data()` pass.
 
 ### IDWT [Inverse transform Precinct]
 

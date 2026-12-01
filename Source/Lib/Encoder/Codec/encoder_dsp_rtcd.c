@@ -253,6 +253,22 @@ void setup_encoder_rtcd_internal(CPU_FLAGS flags) {
                     convert_packed_to_planar_rgb_16bit_avx2,
                     convert_packed_to_planar_rgb_16bit_avx512);
     SET_AVX2_AVX512(forward_rct_line_rtcd, forward_rct_line, forward_rct_line_avx2, forward_rct_line_avx512);
+    SET_AVX2_AVX512(linear_input_scaling_rct_8bit,
+                    linear_input_scaling_rct_8bit_c,
+                    linear_input_scaling_rct_8bit_avx2,
+                    linear_input_scaling_rct_8bit_avx512);
+    SET_AVX2_AVX512(transform_vertical_loop_lf_hf_hf_line_x_input_8bit,
+                    transform_vertical_loop_lf_hf_hf_line_x_input_8bit_c,
+                    transform_vertical_loop_lf_hf_hf_line_x_input_8bit_avx2,
+                    transform_vertical_loop_lf_hf_hf_line_x_input_8bit_avx512);
+    SET_AVX2_AVX512(transform_vertical_loop_lf_hf_hf_line_x_input_16bit,
+                    transform_vertical_loop_lf_hf_hf_line_x_input_16bit_c,
+                    transform_vertical_loop_lf_hf_hf_line_x_input_16bit_avx2,
+                    transform_vertical_loop_lf_hf_hf_line_x_input_16bit_avx512);
+    SET_AVX2_AVX512(transform_vertical_loop_lf_hf_hf_line_x_input_16bit_msb,
+                    transform_vertical_loop_lf_hf_hf_line_x_input_16bit_msb_c,
+                    transform_vertical_loop_lf_hf_hf_line_x_input_16bit_msb_avx2,
+                    transform_vertical_loop_lf_hf_hf_line_x_input_16bit_msb_avx512);
     SET_AVX2_AVX512(
         gc_lossless_stats_gtli0, gc_lossless_stats_gtli0_c, gc_lossless_stats_gtli0_avx2, gc_lossless_stats_gtli0_avx512);
     SET_AVX2_AVX512(rc_lut_derive, rc_lut_derive_c, rc_lut_derive_avx2, rc_lut_derive_avx512);

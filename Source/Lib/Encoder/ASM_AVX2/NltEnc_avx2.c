@@ -164,3 +164,54 @@ void linear_input_scaling_line_16bit_msb_avx2(const uint16_t* src, int32_t* dst,
         dst[i] = ((uint32_t)src[i] << shift) - offset;
     }
 }
+
+/* Fused 8-bit linear input scaling + forward RCT. Because r, g, b all subtract the same offset,
+ * offset cancels out of c1 = b - g and c2 = r - g; for 8-bit inputs (b - g in [-255, 255]) and
+ * JPEG XS Bw <= 20 (shift <= 12), shifting signed differences left in 32-bit lanes is exact. */
+void linear_input_scaling_rct_8bit_avx2(const uint8_t* src0, const uint8_t* src1, const uint8_t* src2, int32_t* dst0,
+                                        int32_t* dst1, int32_t* dst2, uint32_t width, uint8_t shift, int32_t offset) {
+    const __m256i offset_v = _mm256_set1_epi32(offset);
+    uint32_t i = 0;
+    for (; i + 16 <= width; i += 16) {
+        if ((i & 63u) == 0) {
+            _mm_prefetch((const char*)(src0 + i) + INPUT_PREFETCH_DISTANCE, _MM_HINT_T0);
+            _mm_prefetch((const char*)(src1 + i) + INPUT_PREFETCH_DISTANCE, _MM_HINT_T0);
+            _mm_prefetch((const char*)(src2 + i) + INPUT_PREFETCH_DISTANCE, _MM_HINT_T0);
+        }
+        const __m128i r_raw = _mm_loadu_si128((const __m128i*)(src0 + i));
+        const __m128i g_raw = _mm_loadu_si128((const __m128i*)(src1 + i));
+        const __m128i b_raw = _mm_loadu_si128((const __m128i*)(src2 + i));
+
+        const __m256i r0 = _mm256_cvtepu8_epi32(r_raw);
+        const __m256i g0 = _mm256_cvtepu8_epi32(g_raw);
+        const __m256i b0 = _mm256_cvtepu8_epi32(b_raw);
+        const __m256i c1_0 = _mm256_slli_epi32(_mm256_sub_epi32(b0, g0), shift);
+        const __m256i c2_0 = _mm256_slli_epi32(_mm256_sub_epi32(r0, g0), shift);
+        const __m256i c0_0 = _mm256_add_epi32(_mm256_sub_epi32(_mm256_slli_epi32(g0, shift), offset_v),
+                                              _mm256_srai_epi32(_mm256_add_epi32(c1_0, c2_0), 2));
+        _mm256_storeu_si256((__m256i*)(dst0 + i), c0_0);
+        _mm256_storeu_si256((__m256i*)(dst1 + i), c1_0);
+        _mm256_storeu_si256((__m256i*)(dst2 + i), c2_0);
+
+        const __m256i r1 = _mm256_cvtepu8_epi32(_mm_srli_si128(r_raw, 8));
+        const __m256i g1 = _mm256_cvtepu8_epi32(_mm_srli_si128(g_raw, 8));
+        const __m256i b1 = _mm256_cvtepu8_epi32(_mm_srli_si128(b_raw, 8));
+        const __m256i c1_1 = _mm256_slli_epi32(_mm256_sub_epi32(b1, g1), shift);
+        const __m256i c2_1 = _mm256_slli_epi32(_mm256_sub_epi32(r1, g1), shift);
+        const __m256i c0_1 = _mm256_add_epi32(_mm256_sub_epi32(_mm256_slli_epi32(g1, shift), offset_v),
+                                              _mm256_srai_epi32(_mm256_add_epi32(c1_1, c2_1), 2));
+        _mm256_storeu_si256((__m256i*)(dst0 + i + 8), c0_1);
+        _mm256_storeu_si256((__m256i*)(dst1 + i + 8), c1_1);
+        _mm256_storeu_si256((__m256i*)(dst2 + i + 8), c2_1);
+    }
+    for (; i < width; i++) {
+        const int32_t r = (int32_t)((uint32_t)src0[i] << shift) - offset;
+        const int32_t g = (int32_t)((uint32_t)src1[i] << shift) - offset;
+        const int32_t b = (int32_t)((uint32_t)src2[i] << shift) - offset;
+        const int32_t c1 = b - g;
+        const int32_t c2 = r - g;
+        dst0[i] = g + ((c1 + c2) >> 2);
+        dst1[i] = c1;
+        dst2[i] = c2;
+    }
+}

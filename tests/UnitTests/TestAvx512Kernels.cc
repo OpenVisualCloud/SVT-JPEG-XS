@@ -14,12 +14,14 @@
 #include "Codestream.h"
 #include "Definitions.h"
 #include "Dequant.h"
+#include "Dwt.h"
 #include "EncDec.h"
 #include "GcStageProcess.h"
 #include "Idwt.h"
 #include "Mct.h"
 #include "MctEnc.h"
 #include "NltDec.h"
+#include "NltEnc.h"
 #include "PackPrecinct.h"
 #include "Packing.h"
 #include "Precinct.h"
@@ -622,6 +624,195 @@ TEST(avx512_kernels, idwt_vertical_line_output_8bit_and_16bit) {
                 ASSERT_EQ(t_odd16, r_odd16) << "16bit w=" << w << " depth=" << depth << " msb=" << (int)msb;
                 ASSERT_EQ(t_even16, r_even16) << "16bit w=" << w << " depth=" << depth << " msb=" << (int)msb;
             }
+        }
+    }
+}
+
+TEST(avx512_kernels, idwt_vertical_line_rct_output_8bit_and_16bit) {
+    if (!has_avx512_bmi2()) {
+        GTEST_SKIP();
+    }
+    svt_jxs_test_tool::SVTRandom rnd(-600000, 600000);
+    const uint32_t widths[] = {2, 3, 15, 16, 17, 31, 32, 33, 64, 67};
+    const uint32_t guard = 16;
+    const uint32_t bw = 20;
+
+    for (uint32_t w : widths) {
+        std::vector<int32_t> lf[3], hf0[3], hf1[3], out0[3];
+        std::vector<int32_t> ref_out1[3], ref_out2[3], dummy3[3], tst_out2[3];
+        for (int c = 0; c < 3; ++c) {
+            lf[c].resize(w);
+            hf0[c].resize(w);
+            hf1[c].resize(w);
+            out0[c].resize(w);
+            for (uint32_t i = 0; i < w; ++i) {
+                lf[c][i] = rnd.random();
+                hf0[c][i] = rnd.random();
+                hf1[c][i] = rnd.random();
+                out0[c][i] = rnd.random();
+            }
+            ref_out1[c].assign(w, 0);
+            ref_out2[c].assign(w + guard, 0x13579);
+            dummy3[c].assign(w, 0);
+            tst_out2[c].assign(w + guard, 0x13579);
+            int32_t* ptrs[4] = {out0[c].data(), ref_out1[c].data(), ref_out2[c].data(), dummy3[c].data()};
+            idwt_vertical_line_c(lf[c].data(), hf0[c].data(), hf1[c].data(), ptrs, w, 0, 0, 16);
+        }
+
+        const int32_t* p_lf[3] = {lf[0].data(), lf[1].data(), lf[2].data()};
+        const int32_t* p_hf0[3] = {hf0[0].data(), hf0[1].data(), hf0[2].data()};
+        const int32_t* p_hf1[3] = {hf1[0].data(), hf1[1].data(), hf1[2].data()};
+        const int32_t* p_out0[3] = {out0[0].data(), out0[1].data(), out0[2].data()};
+        int32_t* p_tst_out2[3] = {tst_out2[0].data(), tst_out2[1].data(), tst_out2[2].data()};
+
+        std::vector<uint8_t> ro[3], re[3], to[3], te[3];
+        for (int c = 0; c < 3; ++c) {
+            ro[c].assign(w + guard, 0x5A);
+            re[c].assign(w + guard, 0x5A);
+            to[c].assign(w + guard, 0x5A);
+            te[c].assign(w + guard, 0x5A);
+        }
+        inverse_rct_output_8bit_line_c(
+            ref_out1[0].data(), ref_out1[1].data(), ref_out1[2].data(), bw, 8, ro[0].data(), ro[1].data(), ro[2].data(), w);
+        inverse_rct_output_8bit_line_c(
+            ref_out2[0].data(), ref_out2[1].data(), ref_out2[2].data(), bw, 8, re[0].data(), re[1].data(), re[2].data(), w);
+        uint8_t* p_to[3] = {to[0].data(), to[1].data(), to[2].data()};
+        uint8_t* p_te[3] = {te[0].data(), te[1].data(), te[2].data()};
+        idwt_vertical_line_rct_output_8bit_avx512(p_lf, p_hf0, p_hf1, p_out0, p_tst_out2, p_to, p_te, w, bw, 8);
+        for (int c = 0; c < 3; ++c) {
+            ASSERT_EQ(tst_out2[c], ref_out2[c]) << "8bit out2 c=" << c << " w=" << w;
+            ASSERT_EQ(to[c], ro[c]) << "8bit odd c=" << c << " w=" << w;
+            ASSERT_EQ(te[c], re[c]) << "8bit even c=" << c << " w=" << w;
+        }
+
+        for (uint32_t depth : {10u, 12u}) {
+            for (uint8_t msb : {uint8_t(0), uint8_t(1)}) {
+                std::vector<uint16_t> ro16[3], re16[3], to16[3], te16[3];
+                for (int c = 0; c < 3; ++c) {
+                    tst_out2[c].assign(w + guard, 0x13579);
+                    ro16[c].assign(w + guard, 0xA5A5);
+                    re16[c].assign(w + guard, 0xA5A5);
+                    to16[c].assign(w + guard, 0xA5A5);
+                    te16[c].assign(w + guard, 0xA5A5);
+                }
+                inverse_rct_output_16bit_line_c(ref_out1[0].data(),
+                                                ref_out1[1].data(),
+                                                ref_out1[2].data(),
+                                                bw,
+                                                depth,
+                                                ro16[0].data(),
+                                                ro16[1].data(),
+                                                ro16[2].data(),
+                                                w,
+                                                msb);
+                inverse_rct_output_16bit_line_c(ref_out2[0].data(),
+                                                ref_out2[1].data(),
+                                                ref_out2[2].data(),
+                                                bw,
+                                                depth,
+                                                re16[0].data(),
+                                                re16[1].data(),
+                                                re16[2].data(),
+                                                w,
+                                                msb);
+                uint16_t* p_to16[3] = {to16[0].data(), to16[1].data(), to16[2].data()};
+                uint16_t* p_te16[3] = {te16[0].data(), te16[1].data(), te16[2].data()};
+                idwt_vertical_line_rct_output_16bit_avx512(
+                    p_lf, p_hf0, p_hf1, p_out0, p_tst_out2, p_to16, p_te16, w, bw, depth, msb);
+                for (int c = 0; c < 3; ++c) {
+                    ASSERT_EQ(tst_out2[c], ref_out2[c]) << "16bit out2 c=" << c << " w=" << w;
+                    ASSERT_EQ(to16[c], ro16[c]) << "16bit odd c=" << c << " w=" << w << " depth=" << depth << " msb=" << (int)msb;
+                    ASSERT_EQ(te16[c], re16[c]) << "16bit even c=" << c << " w=" << w << " depth=" << depth << " msb=" << (int)msb;
+                }
+            }
+        }
+    }
+}
+
+TEST(avx512_kernels, transform_vertical_loop_input_and_rct_8bit) {
+    if (!has_avx512_bmi2()) {
+        GTEST_SKIP();
+    }
+    svt_jxs_test_tool::SVTRandom rnd(0, 0xFFFF);
+    const uint32_t widths[] = {1, 2, 15, 16, 17, 31, 32, 33, 64, 67};
+    const uint32_t guard = 16;
+    const uint32_t bw = 20;
+
+    for (uint32_t w : widths) {
+        std::vector<int32_t> hf_prev(w);
+        for (uint32_t i = 0; i < w; ++i) {
+            hf_prev[i] = static_cast<int32_t>(rnd.random()) - 32768;
+        }
+
+        /* 8-bit fused V2 vertical DWT + input scaling & RCT */
+        {
+            const uint8_t shift = (uint8_t)(bw - 8);
+            const int32_t offset = -(1 << (bw - 1));
+            std::vector<uint8_t> l0(w), l1(w), l2(w);
+            for (uint32_t i = 0; i < w; ++i) {
+                l0[i] = static_cast<uint8_t>(rnd.random() & 0xFF);
+                l1[i] = static_cast<uint8_t>(rnd.random() & 0xFF);
+                l2[i] = static_cast<uint8_t>(rnd.random() & 0xFF);
+            }
+            std::vector<int32_t> s0(w), s1(w), s2(w);
+            linear_input_scaling_line_8bit_c(l0.data(), s0.data(), w, shift, offset);
+            linear_input_scaling_line_8bit_c(l1.data(), s1.data(), w, shift, offset);
+            linear_input_scaling_line_8bit_c(l2.data(), s2.data(), w, shift, offset);
+            std::vector<int32_t> r_lf(w + guard, 0x112233), r_hf(w + guard, 0x445566);
+            std::vector<int32_t> t_lf(w + guard, 0x112233), t_hf(w + guard, 0x445566);
+            transform_vertical_loop_lf_hf_hf_line_x_c(w, r_lf.data(), r_hf.data(), hf_prev.data(), s0.data(), s1.data(), s2.data());
+            transform_vertical_loop_lf_hf_hf_line_x_input_8bit_avx512(
+                w, t_lf.data(), t_hf.data(), hf_prev.data(), l0.data(), l1.data(), l2.data(), shift, offset);
+            ASSERT_EQ(t_lf, r_lf) << "8bit avx512 lf w=" << w;
+            ASSERT_EQ(t_hf, r_hf) << "8bit avx512 hf w=" << w;
+
+            std::vector<int32_t> r0 = s0, r1 = s1, r2 = s2;
+            forward_rct_line(r0.data(), r1.data(), r2.data(), w);
+            r0.insert(r0.end(), guard, 0x778899);
+            r1.insert(r1.end(), guard, 0x778899);
+            r2.insert(r2.end(), guard, 0x778899);
+            std::vector<int32_t> rt0(w + guard, 0x778899), rt1(w + guard, 0x778899), rt2(w + guard, 0x778899);
+            linear_input_scaling_rct_8bit_avx512(
+                l0.data(), l1.data(), l2.data(), rt0.data(), rt1.data(), rt2.data(), w, shift, offset);
+            ASSERT_EQ(rt0, r0) << "rct avx512 0 w=" << w;
+            ASSERT_EQ(rt1, r1) << "rct avx512 1 w=" << w;
+            ASSERT_EQ(rt2, r2) << "rct avx512 2 w=" << w;
+        }
+
+        for (uint8_t depth : {uint8_t(10), uint8_t(12)}) {
+            const uint8_t shift = (uint8_t)(bw - depth);
+            const uint8_t shift_msb = (uint8_t)(bw - 16);
+            const int32_t offset = -(1 << (bw - 1));
+            std::vector<uint16_t> l0(w), l1(w), l2(w);
+            for (uint32_t i = 0; i < w; ++i) {
+                l0[i] = static_cast<uint16_t>(rnd.random());
+                l1[i] = static_cast<uint16_t>(rnd.random());
+                l2[i] = static_cast<uint16_t>(rnd.random());
+            }
+            std::vector<int32_t> s0(w), s1(w), s2(w);
+            linear_input_scaling_line_16bit_c(l0.data(), s0.data(), w, shift, offset, depth);
+            linear_input_scaling_line_16bit_c(l1.data(), s1.data(), w, shift, offset, depth);
+            linear_input_scaling_line_16bit_c(l2.data(), s2.data(), w, shift, offset, depth);
+            std::vector<int32_t> r_lf(w + guard, 0x112233), r_hf(w + guard, 0x445566);
+            std::vector<int32_t> t_lf(w + guard, 0x112233), t_hf(w + guard, 0x445566);
+            transform_vertical_loop_lf_hf_hf_line_x_c(w, r_lf.data(), r_hf.data(), hf_prev.data(), s0.data(), s1.data(), s2.data());
+            transform_vertical_loop_lf_hf_hf_line_x_input_16bit_avx512(
+                w, t_lf.data(), t_hf.data(), hf_prev.data(), l0.data(), l1.data(), l2.data(), shift, offset, depth);
+            ASSERT_EQ(t_lf, r_lf) << "16bit avx512 lf w=" << w << " depth=" << (int)depth;
+            ASSERT_EQ(t_hf, r_hf) << "16bit avx512 hf w=" << w << " depth=" << (int)depth;
+
+            linear_input_scaling_line_16bit_msb_c(l0.data(), s0.data(), w, shift_msb, offset, depth);
+            linear_input_scaling_line_16bit_msb_c(l1.data(), s1.data(), w, shift_msb, offset, depth);
+            linear_input_scaling_line_16bit_msb_c(l2.data(), s2.data(), w, shift_msb, offset, depth);
+            std::fill(r_lf.begin(), r_lf.end(), 0x112233);
+            std::fill(r_hf.begin(), r_hf.end(), 0x445566);
+            std::fill(t_lf.begin(), t_lf.end(), 0x112233);
+            std::fill(t_hf.begin(), t_hf.end(), 0x445566);
+            transform_vertical_loop_lf_hf_hf_line_x_c(w, r_lf.data(), r_hf.data(), hf_prev.data(), s0.data(), s1.data(), s2.data());
+            transform_vertical_loop_lf_hf_hf_line_x_input_16bit_msb_avx512(
+                w, t_lf.data(), t_hf.data(), hf_prev.data(), l0.data(), l1.data(), l2.data(), shift_msb, offset);
+            ASSERT_EQ(t_lf, r_lf) << "16bit_msb avx512 lf w=" << w << " depth=" << (int)depth;
+            ASSERT_EQ(t_hf, r_hf) << "16bit_msb avx512 hf w=" << w << " depth=" << (int)depth;
         }
     }
 }

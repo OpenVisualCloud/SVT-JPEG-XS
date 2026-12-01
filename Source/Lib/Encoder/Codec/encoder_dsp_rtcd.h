@@ -68,6 +68,18 @@ RTCD_EXTERN void (*transform_vertical_loop_lf_hf_line_x_prev)(uint32_t width, in
 RTCD_EXTERN void (*transform_vertical_loop_lf_hf_hf_line_x)(uint32_t width, int32_t* out_lf, int32_t* out_hf,
                                                             const int32_t* in_hf_prev, const int32_t* line_0,
                                                             const int32_t* line_1, const int32_t* line_2);
+RTCD_EXTERN void (*transform_vertical_loop_lf_hf_hf_line_x_input_8bit)(uint32_t width, int32_t* out_lf, int32_t* out_hf,
+                                                                       const int32_t* in_hf_prev, const uint8_t* line_0,
+                                                                       const uint8_t* line_1, const uint8_t* line_2,
+                                                                       uint8_t shift, int32_t offset);
+RTCD_EXTERN void (*transform_vertical_loop_lf_hf_hf_line_x_input_16bit)(uint32_t width, int32_t* out_lf, int32_t* out_hf,
+                                                                        const int32_t* in_hf_prev, const uint16_t* line_0,
+                                                                        const uint16_t* line_1, const uint16_t* line_2,
+                                                                        uint8_t shift, int32_t offset, uint8_t bit_depth);
+RTCD_EXTERN void (*transform_vertical_loop_lf_hf_hf_line_x_input_16bit_msb)(uint32_t width, int32_t* out_lf, int32_t* out_hf,
+                                                                            const int32_t* in_hf_prev, const uint16_t* line_0,
+                                                                            const uint16_t* line_1, const uint16_t* line_2,
+                                                                            uint8_t shift, int32_t offset);
 RTCD_EXTERN void (*transform_vertical_loop_lf_hf_hf_line_last_even)(uint32_t width, int32_t* out_lf, int32_t* out_hf,
                                                                     const int32_t* in_hf_prev, const int32_t* line_0,
                                                                     const int32_t* line_1);
@@ -96,6 +108,8 @@ RTCD_EXTERN void (*convert_packed_to_planar_rgb_8bit)(const void* in_rgb, void* 
 RTCD_EXTERN void (*convert_packed_to_planar_rgb_16bit)(const void* in_rgb, void* out_comp1, void* out_comp2, void* out_comp3,
                                                        uint32_t line_width);
 RTCD_EXTERN void (*forward_rct_line_rtcd)(int32_t* comp0, int32_t* comp1, int32_t* comp2, uint32_t width);
+RTCD_EXTERN void (*linear_input_scaling_rct_8bit)(const uint8_t* src0, const uint8_t* src1, const uint8_t* src2, int32_t* dst0,
+                                                  int32_t* dst1, int32_t* dst2, uint32_t width, uint8_t shift, int32_t offset);
 RTCD_EXTERN void (*gc_lossless_stats_gtli0)(const uint8_t* data, uint32_t width, uint32_t* out_sum, uint16_t* out_zero);
 RTCD_EXTERN void (*rc_lut_derive)(uint16_t* gc_hist, uint32_t* no_sign_tbl, uint32_t* sign_tbl, uint16_t* sig_hist);
 RTCD_EXTERN void (*pack_significance)(bitstream_writer_t* bitstream, uint8_t gtli, uint8_t* significance_data_max_ptr,

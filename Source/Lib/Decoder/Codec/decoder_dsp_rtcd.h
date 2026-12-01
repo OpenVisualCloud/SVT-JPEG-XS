@@ -52,6 +52,9 @@ RTCD_EXTERN void (*inverse_rct_output_16bit_line)(const int32_t* in0, const int3
 RTCD_EXTERN SvtJxsErrorType_t (*unpack_data)(bitstream_reader_t* bitstream, uint16_t* buf, uint32_t w, uint8_t* gclis,
                                              uint32_t group_size, uint8_t gtli, uint8_t sign_flag, uint8_t* leftover_signs_num,
                                              int32_t* precinct_bits_left);
+RTCD_EXTERN SvtJxsErrorType_t (*unpack_data_dequant_inv_sign)(bitstream_reader_t* bitstream, uint16_t* buf, uint32_t w,
+                                                              uint8_t* gclis, uint32_t group_size, uint8_t gtli,
+                                                              int32_t* precinct_bits_left);
 /* The sign sub-packet of a line (Fs = 1): one bit for every non-zero coefficient, in coefficient order. */
 RTCD_EXTERN SvtJxsErrorType_t (*unpack_sign)(bitstream_reader_t* bitstream, uint16_t* buf, uint32_t w, uint32_t group_size,
                                              uint8_t leftover_signs_num, int32_t* precinct_bits_left);
@@ -81,6 +84,14 @@ RTCD_EXTERN void (*idwt_vertical_line_output_8bit)(const int32_t* in_lf, const i
 RTCD_EXTERN void (*idwt_vertical_line_output_16bit)(const int32_t* in_lf, const int32_t* in_hf0, const int32_t* in_hf1,
                                                     const int32_t* in_out0, int32_t* out2, uint16_t* img_odd, uint16_t* img_even,
                                                     uint32_t len, uint32_t bw, uint32_t depth, uint8_t msb_aligned);
+RTCD_EXTERN void (*idwt_vertical_line_rct_output_8bit)(const int32_t* in_lf[3], const int32_t* in_hf0[3],
+                                                       const int32_t* in_hf1[3], const int32_t* in_out0[3], int32_t* out2[3],
+                                                       uint8_t* img_odd[3], uint8_t* img_even[3], uint32_t len, uint32_t bw,
+                                                       uint32_t depth);
+RTCD_EXTERN void (*idwt_vertical_line_rct_output_16bit)(const int32_t* in_lf[3], const int32_t* in_hf0[3],
+                                                        const int32_t* in_hf1[3], const int32_t* in_out0[3], int32_t* out2[3],
+                                                        uint16_t* img_odd[3], uint16_t* img_even[3], uint32_t len, uint32_t bw,
+                                                        uint32_t depth, uint8_t msb_aligned);
 #ifdef __cplusplus
 } // extern "C"
 #endif

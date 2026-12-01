@@ -604,169 +604,204 @@ void* pack_stage_kernel(void* input_ptr) {
 
         pi_t* pi = &pcs_ptr->enc_common->pi;
         svt_jpeg_xs_encoder_common_t* enc_common = pcs_ptr->enc_common;
-        SvtJxsErrorType_t error = 0;
+        const uint32_t slice_count = pack_input->slice_count ? pack_input->slice_count : 1u;
+        const uint32_t first_slice_idx = pack_input->slice_idx;
+        uint32_t cur_out_begin = pack_input->out_bytes_begin;
+        SvtJxsErrorType_t batch_error = SvtJxsErrorNone;
+        uint32_t last_slice_real_bytes = 0;
 
-        /*Write Slice header*/
-        bitstream_writer_t bitstream;
-        slice_init_bitstream(&bitstream, pcs_ptr, pack_input);
-
-        /*RC and Quantization*/
-        uint32_t prec_first_idx = pi->precincts_per_slice * pack_input->slice_idx;
-        uint32_t prec_num = pi->precincts_per_slice;
-        int32_t last_slice = (pack_input->slice_idx == enc_common->pi.slice_num - 1);
-        if (last_slice) {
-            prec_num = pi->precincts_line_num - prec_first_idx;
-        }
-        uint32_t min_budget_per_prec_bytes = pack_input->slice_budget_bytes / prec_num;
-        uint32_t left_budget_bytes = pack_input->slice_budget_bytes - min_budget_per_prec_bytes * prec_num;
-        /* Budget if not divide by precincts number then distribution size for upper precinct
-         * Example Budget for 4 precincts:
-         * 45/4 = 11 Left 1 Budgets: 12 11 11 11
-         * 46/4 = 11 Left 2 Budgets: 12 12 11 11
-         * 47/4 = 11 Left 3 Budgets: 12 12 12 11
-         * 48/4 = 12 Left 0 Budgets: 12 12 12 12
-         */
-
-        precinct_enc_t* precincts = context_ptr->temp_precincts_in_slice;
-
-        /*Calculate Slice*/
-        if (enc_common->rate_control_mode == RC_CBR_PER_PRECINCT ||
-            enc_common->rate_control_mode == RC_CBR_PER_PRECINCT_MOVE_PADDING) {
-            /*RC Budget per precinct. One loop for DWT, RC, and PACK.*/
-            precinct_enc_t* precinct_top = NULL;
-            precinct_enc_t* precinct = NULL;
-            uint8_t precinct_index = 0;
-            if (enc_common->coding_vertical_prediction_mode == METHOD_PRED_DISABLE) {
-                precinct = &precincts[precinct_index];
-            }
-
-            uint32_t first_budget_per_prec_bytes = min_budget_per_prec_bytes;
-
-            if (enc_common->rate_control_mode == RC_CBR_PER_PRECINCT_MOVE_PADDING) {
-                if (enc_common->coding_signs_handling == SIGN_HANDLING_STRATEGY_FAST) {
-                    first_budget_per_prec_bytes = first_budget_per_prec_bytes *
-                        (100 + TUNING_RC_CBR_PER_PRECINCT_MOVE_PADDING_FIRST_PREC_BIGGER_WITH_SIGN_LAZY_PERCENT) / 100;
+        for (uint32_t sb = 0; sb < slice_count; sb++) {
+            PackInput_t slice_in_storage;
+            PackInput_t* cur_pack_input = pack_input;
+            if (slice_count > 1) {
+                const uint32_t s_idx = first_slice_idx + sb;
+                slice_in_storage = *pack_input;
+                slice_in_storage.slice_idx = s_idx;
+                slice_in_storage.slice_count = 1u;
+                slice_in_storage.out_bytes_begin = cur_out_begin;
+                if (s_idx != enc_common->pi.slice_num - 1) {
+                    slice_in_storage.slice_budget_bytes = enc_common->slice_sizes[s_idx] - SLICE_HEADER_SIZE_BYTES;
+                    slice_in_storage.out_bytes_end = cur_out_begin + enc_common->slice_sizes[s_idx];
+                    slice_in_storage.write_tail = 0;
                 }
                 else {
-                    first_budget_per_prec_bytes = first_budget_per_prec_bytes *
-                        (100 + TUNING_RC_CBR_PER_PRECINCT_MOVE_PADDING_FIRST_PREC_BIGGER_NO_SIGN_LAZY_PERCENT) / 100;
+                    slice_in_storage.slice_budget_bytes = enc_common->slice_sizes[s_idx] - SLICE_HEADER_SIZE_BYTES -
+                        CODESTREAM_SIZE_BYTES;
+                    slice_in_storage.out_bytes_end = cur_out_begin + enc_common->slice_sizes[s_idx] - CODESTREAM_SIZE_BYTES;
+                    slice_in_storage.tail_bytes_begin = slice_in_storage.out_bytes_end;
+                    slice_in_storage.write_tail = 1;
                 }
-                first_budget_per_prec_bytes = MIN(pack_input->slice_budget_bytes, first_budget_per_prec_bytes);
-                if (prec_num > 1) {
-                    uint32_t left_after_first = pack_input->slice_budget_bytes - first_budget_per_prec_bytes;
-                    min_budget_per_prec_bytes = left_after_first / (prec_num - 1);
-                    left_budget_bytes = pack_input->slice_budget_bytes - min_budget_per_prec_bytes * (prec_num - 1) -
-                        first_budget_per_prec_bytes;
-                }
-                else {
-                    left_budget_bytes = 0;
-                }
+                cur_out_begin = slice_in_storage.out_bytes_end;
+                cur_pack_input = &slice_in_storage;
             }
-            assert(pack_input->slice_budget_bytes ==
-                   first_budget_per_prec_bytes + (prec_num - 1) * min_budget_per_prec_bytes + left_budget_bytes);
+            SvtJxsErrorType_t error = 0;
 
-            uint32_t budget_padding_left_bytes = 0; /*Move padding budget between precincts.*/
-            for (uint32_t i = 0; i < prec_num; i++) {
-                uint32_t budget_bytes = (i == 0) ? first_budget_per_prec_bytes : min_budget_per_prec_bytes;
-                if (i < left_budget_bytes) {
-                    budget_bytes++;
-                }
-                budget_bytes += budget_padding_left_bytes;
-#if PRINT_BUDGET
-                printf("Slice: %u Prec %u size bytes: %u\n", pack_input->slice_idx, i, budget_bytes);
-#endif
-                if (enc_common->coding_vertical_prediction_mode != METHOD_PRED_DISABLE) {
-                    precinct_top = precinct;               //Set top for next precinct
-                    precinct = &precincts[precinct_index]; //Get one of the two items to take turns
-                    precinct_index = (precinct_index + 1) % context_ptr->num_alloc_precincts_per_thread;
-                }
-                error = process_precinct(pcs_ptr,
-                                         enc_common,
-                                         pi,
-                                         pack_input->slice_idx,
-                                         prec_first_idx + i,
-                                         i,
-                                         pack_input,
-                                         precinct_top,
-                                         precinct,
-                                         budget_bytes,
-                                         &bitstream,
-                                         &context_ptr->buffers_dwt_tmp,
-                                         &context_ptr->buffers_dwt_per_component,
-                                         prec_num,
-                                         &budget_padding_left_bytes);
-                if (error) {
-#ifndef NDEBUG
-                    SVT_ERROR("err happen when pack prec\n");
-#endif
-                    break;
-                }
-            }
-        }
-        else {
-            error = process_slice(pcs_ptr,
-                                  enc_common,
-                                  pi,
-                                  pack_input,
-                                  precincts,
-                                  prec_num,
-                                  prec_first_idx,
-                                  &context_ptr->buffers_dwt_tmp,
-                                  &context_ptr->buffers_dwt_per_component,
-                                  &bitstream);
-#ifndef NDEBUG
-            if (error) {
-                SVT_ERROR("Error calculate RC or pack for slice: %i\n", pack_input->slice_idx);
-            }
-#endif
-        }
-
-        uint32_t slice_real_bytes = bitstream_writer_get_used_bytes(&bitstream);
-        if (enc_common->lossless_enable) {
-            /* The window is sized from the worst-case bound (EncHandle.c's
-             * lossless_worst_case_bytes_per_frame()), so real bytes written should never exceed it.
-             * This is a real (not NDEBUG-only) check: the writers drop stores past the window but
-             * still advance their offset, so an undersized window shows up here and fails the
-             * frame instead of silently producing a truncated slice. */
-            if (error == SvtJxsErrorNone && slice_real_bytes > pack_input->out_bytes_end - pack_input->out_bytes_begin) {
-                SVT_ERROR("[%s] lossless slice %i overflowed its window: wrote %u bytes, window is %u bytes\n",
-                          __FUNCTION__,
-                          pack_input->slice_idx,
-                          slice_real_bytes,
-                          pack_input->out_bytes_end - pack_input->out_bytes_begin);
-                error = SvtJxsErrorEncodeFrameError;
-            }
-        }
-        else {
-#ifndef NDEBUG
-            if (error == SvtJxsErrorNone) {
-                uint32_t used_bytes_expected = pack_input->out_bytes_end - pack_input->out_bytes_begin;
-                if (used_bytes_expected != slice_real_bytes) {
-                    SVT_ERROR("Error pack slice: %i, Expected write to bitstream: %u Get: %u\n",
-                              pack_input->slice_idx,
-                              used_bytes_expected,
-                              slice_real_bytes);
-                    assert(0);
-                }
-            }
-#endif
-            assert((error != SvtJxsErrorNone) ||
-                   (slice_real_bytes == pack_input->out_bytes_end - pack_input->out_bytes_begin));
-        }
-
-        //Write End of Bitstream
-        if (error == SvtJxsErrorNone && pack_input->write_tail) {
-            /*Non-lossless: tail sits right at the (exactly-filled) window end. Lossless: window is
-              generous, so the tail must instead follow the real data, not the padded window end.*/
-            uint32_t tail_begin = enc_common->lossless_enable ? pack_input->out_bytes_begin + slice_real_bytes
-                                                                : pack_input->tail_bytes_begin;
-            assert(enc_common->lossless_enable || pack_input->tail_bytes_begin == pack_input->out_bytes_end);
-            void* buf = pcs_ptr->enc_input.bitstream.buffer + tail_begin;
+            /*Write Slice header*/
             bitstream_writer_t bitstream;
-            bitstream_writer_init(&bitstream, buf, CODESTREAM_SIZE_BYTES);
-            write_tail(&bitstream);
+            slice_init_bitstream(&bitstream, pcs_ptr, cur_pack_input);
+
+            /*RC and Quantization*/
+            uint32_t prec_first_idx = pi->precincts_per_slice * cur_pack_input->slice_idx;
+            uint32_t prec_num = pi->precincts_per_slice;
+            int32_t last_slice = (cur_pack_input->slice_idx == enc_common->pi.slice_num - 1);
+            if (last_slice) {
+                prec_num = pi->precincts_line_num - prec_first_idx;
+            }
+            uint32_t min_budget_per_prec_bytes = cur_pack_input->slice_budget_bytes / prec_num;
+            uint32_t left_budget_bytes = cur_pack_input->slice_budget_bytes - min_budget_per_prec_bytes * prec_num;
+
+            precinct_enc_t* precincts = context_ptr->temp_precincts_in_slice;
+
+            /*Calculate Slice*/
+            if (enc_common->rate_control_mode == RC_CBR_PER_PRECINCT ||
+                enc_common->rate_control_mode == RC_CBR_PER_PRECINCT_MOVE_PADDING) {
+                /*RC Budget per precinct. One loop for DWT, RC, and PACK.*/
+                precinct_enc_t* precinct_top = NULL;
+                precinct_enc_t* precinct = NULL;
+                uint8_t precinct_index = 0;
+                if (enc_common->coding_vertical_prediction_mode == METHOD_PRED_DISABLE) {
+                    precinct = &precincts[precinct_index];
+                }
+
+                uint32_t first_budget_per_prec_bytes = min_budget_per_prec_bytes;
+
+                if (enc_common->rate_control_mode == RC_CBR_PER_PRECINCT_MOVE_PADDING) {
+                    if (enc_common->coding_signs_handling == SIGN_HANDLING_STRATEGY_FAST) {
+                        first_budget_per_prec_bytes = first_budget_per_prec_bytes *
+                            (100 + TUNING_RC_CBR_PER_PRECINCT_MOVE_PADDING_FIRST_PREC_BIGGER_WITH_SIGN_LAZY_PERCENT) / 100;
+                    }
+                    else {
+                        first_budget_per_prec_bytes = first_budget_per_prec_bytes *
+                            (100 + TUNING_RC_CBR_PER_PRECINCT_MOVE_PADDING_FIRST_PREC_BIGGER_NO_SIGN_LAZY_PERCENT) / 100;
+                    }
+                    first_budget_per_prec_bytes = MIN(cur_pack_input->slice_budget_bytes, first_budget_per_prec_bytes);
+                    if (prec_num > 1) {
+                        uint32_t left_after_first = cur_pack_input->slice_budget_bytes - first_budget_per_prec_bytes;
+                        min_budget_per_prec_bytes = left_after_first / (prec_num - 1);
+                        left_budget_bytes = cur_pack_input->slice_budget_bytes - min_budget_per_prec_bytes * (prec_num - 1) -
+                            first_budget_per_prec_bytes;
+                    }
+                    else {
+                        left_budget_bytes = 0;
+                    }
+                }
+                assert(cur_pack_input->slice_budget_bytes ==
+                       first_budget_per_prec_bytes + (prec_num - 1) * min_budget_per_prec_bytes + left_budget_bytes);
+
+                uint32_t budget_padding_left_bytes = 0; /*Move padding budget between precincts.*/
+                for (uint32_t i = 0; i < prec_num; i++) {
+                    uint32_t budget_bytes = (i == 0) ? first_budget_per_prec_bytes : min_budget_per_prec_bytes;
+                    if (i < left_budget_bytes) {
+                        budget_bytes++;
+                    }
+                    budget_bytes += budget_padding_left_bytes;
+#if PRINT_BUDGET
+                    printf("Slice: %u Prec %u size bytes: %u\n", cur_pack_input->slice_idx, i, budget_bytes);
+#endif
+                    if (enc_common->coding_vertical_prediction_mode != METHOD_PRED_DISABLE) {
+                        precinct_top = precinct;               //Set top for next precinct
+                        precinct = &precincts[precinct_index]; //Get one of the two items to take turns
+                        precinct_index = (precinct_index + 1) % context_ptr->num_alloc_precincts_per_thread;
+                    }
+                    error = process_precinct(pcs_ptr,
+                                             enc_common,
+                                             pi,
+                                             cur_pack_input->slice_idx,
+                                             prec_first_idx + i,
+                                             i,
+                                             cur_pack_input,
+                                             precinct_top,
+                                             precinct,
+                                             budget_bytes,
+                                             &bitstream,
+                                             &context_ptr->buffers_dwt_tmp,
+                                             &context_ptr->buffers_dwt_per_component,
+                                             prec_num,
+                                             &budget_padding_left_bytes);
+                    if (error) {
+#ifndef NDEBUG
+                        SVT_ERROR("err happen when pack prec\n");
+#endif
+                        break;
+                    }
+                }
+            }
+            else {
+                error = process_slice(pcs_ptr,
+                                      enc_common,
+                                      pi,
+                                      cur_pack_input,
+                                      precincts,
+                                      prec_num,
+                                      prec_first_idx,
+                                      &context_ptr->buffers_dwt_tmp,
+                                      &context_ptr->buffers_dwt_per_component,
+                                      &bitstream);
+#ifndef NDEBUG
+                if (error) {
+                    SVT_ERROR("Error calculate RC or pack for slice: %i\n", cur_pack_input->slice_idx);
+                }
+#endif
+            }
+
+            uint32_t slice_real_bytes = bitstream_writer_get_used_bytes(&bitstream);
             if (enc_common->lossless_enable) {
-                slice_real_bytes += CODESTREAM_SIZE_BYTES;
+                /* The window is sized from the worst-case bound (EncHandle.c's
+                 * lossless_worst_case_bytes_per_frame()), so real bytes written should never exceed it.
+                 * This is a real (not NDEBUG-only) check: the writers drop stores past the window but
+                 * still advance their offset, so an undersized window shows up here and fails the
+                 * frame instead of silently producing a truncated slice. */
+                if (error == SvtJxsErrorNone &&
+                    slice_real_bytes > cur_pack_input->out_bytes_end - cur_pack_input->out_bytes_begin) {
+                    SVT_ERROR("[%s] lossless slice %i overflowed its window: wrote %u bytes, window is %u bytes\n",
+                              __FUNCTION__,
+                              cur_pack_input->slice_idx,
+                              slice_real_bytes,
+                              cur_pack_input->out_bytes_end - cur_pack_input->out_bytes_begin);
+                    error = SvtJxsErrorEncodeFrameError;
+                }
+            }
+            else {
+#ifndef NDEBUG
+                if (error == SvtJxsErrorNone) {
+                    uint32_t used_bytes_expected = cur_pack_input->out_bytes_end - cur_pack_input->out_bytes_begin;
+                    if (used_bytes_expected != slice_real_bytes) {
+                        SVT_ERROR("Error pack slice: %i, Expected write to bitstream: %u Get: %u\n",
+                                  cur_pack_input->slice_idx,
+                                  used_bytes_expected,
+                                  slice_real_bytes);
+                        assert(0);
+                    }
+                }
+#endif
+                assert((error != SvtJxsErrorNone) ||
+                       (slice_real_bytes == cur_pack_input->out_bytes_end - cur_pack_input->out_bytes_begin));
+            }
+
+            //Write End of Bitstream
+            if (error == SvtJxsErrorNone && cur_pack_input->write_tail) {
+                /*Non-lossless: tail sits right at the (exactly-filled) window end. Lossless: window is
+                  generous, so the tail must instead follow the real data, not the padded window end.*/
+                uint32_t tail_begin = enc_common->lossless_enable ? cur_pack_input->out_bytes_begin + slice_real_bytes
+                                                                    : cur_pack_input->tail_bytes_begin;
+                assert(enc_common->lossless_enable || cur_pack_input->tail_bytes_begin == cur_pack_input->out_bytes_end);
+                void* buf = pcs_ptr->enc_input.bitstream.buffer + tail_begin;
+                bitstream_writer_t tail_bitstream;
+                bitstream_writer_init(&tail_bitstream, buf, CODESTREAM_SIZE_BYTES);
+                write_tail(&tail_bitstream);
+                if (enc_common->lossless_enable) {
+                    slice_real_bytes += CODESTREAM_SIZE_BYTES;
+                }
+            }
+
+            /* Each slice index belongs to exactly one worker, and posting PackOutput to the final
+             * stage FIFO publishes these writes before FinalStageProcess compacts the frame. */
+            if (enc_common->lossless_enable) {
+                pcs_ptr->slice_real_bytes_arr[cur_pack_input->slice_idx] = slice_real_bytes;
+            }
+            last_slice_real_bytes = slice_real_bytes;
+            if (batch_error == SvtJxsErrorNone && error != SvtJxsErrorNone) {
+                batch_error = error;
             }
         }
 
@@ -779,9 +814,10 @@ void* pack_stage_kernel(void* input_ptr) {
 #endif
         PackOutput* pack_out = (PackOutput*)output_wrapper_ptr->object_ptr;
         pack_out->pcs_wrapper_ptr = pcs_wrapper_ptr;
-        pack_out->slice_idx = pack_input->slice_idx;
-        pack_out->slice_error = error;
-        pack_out->slice_real_bytes = slice_real_bytes;
+        pack_out->slice_idx = first_slice_idx;
+        pack_out->slice_count = slice_count;
+        pack_out->slice_error = batch_error;
+        pack_out->slice_real_bytes = last_slice_real_bytes;
 #ifdef FLAG_DEADLOCK_DETECT
         printf("07[%s:%i] frame: %03li slice: %03d\n", __func__, __LINE__, (size_t)pcs_ptr->frame_number, pack_out->slice_idx);
 #endif

@@ -52,7 +52,15 @@ PackInput_t* pre_rc_send_frame_to_pack_slices(PictureControlSet* pcs_ptr, Fifo_t
     }
 
     uint32_t output_bytes_begin = enc_common->frame_header_length_bytes;
-    for (uint32_t i = 0; i < enc_common->pi.slice_num; i++) {
+    /* In low-latency frame mode (non-packetized) with at least 8 slices, batch 4 consecutive
+     * slices per pack task so workers amortize FIFO round-trips and reuse live V1/V2 DWT state
+     * across slice boundaries (skipping redundant precalculate_slice passes). */
+    const uint32_t use_batch = (enc_common->cpu_profile == CPU_PROFILE_LOW_LATENCY) && !enc_common->slice_packetization_mode &&
+        (enc_common->pi.slice_num >= 8);
+    const uint32_t batch_size = use_batch ? 4u : 1u;
+
+    for (uint32_t i = 0; i < enc_common->pi.slice_num;) {
+        const uint32_t slice_count = MIN(batch_size, enc_common->pi.slice_num - i);
         PackInput_t* pack_input;
         if (enc_common->cpu_profile == CPU_PROFILE_CPU) {
             output_wrapper_ptr = output_wrapper_ptr_next;
@@ -91,6 +99,7 @@ PackInput_t* pre_rc_send_frame_to_pack_slices(PictureControlSet* pcs_ptr, Fifo_t
         }
 
         pack_input->slice_idx = i;
+        pack_input->slice_count = slice_count;
         pack_input->out_bytes_begin = output_bytes_begin;
 
         if (i != enc_common->pi.slice_num - 1) {
@@ -106,13 +115,22 @@ PackInput_t* pre_rc_send_frame_to_pack_slices(PictureControlSet* pcs_ptr, Fifo_t
             pack_input->write_tail = 1;
         }
 
-        output_bytes_begin = pack_input->out_bytes_end;
+        for (uint32_t s = 0; s < slice_count; s++) {
+            const uint32_t s_idx = i + s;
+            if (s_idx != enc_common->pi.slice_num - 1) {
+                output_bytes_begin += enc_common->slice_sizes[s_idx];
+            }
+            else {
+                output_bytes_begin += enc_common->slice_sizes[s_idx] - CODESTREAM_SIZE_BYTES;
+            }
+        }
         pack_input->pcs_wrapper_ptr = pcs_wrapper_ptr;
 #ifdef FLAG_DEADLOCK_DETECT
         printf("04[%s:%i] frame: %03li slice: %03d\n", __func__, __LINE__, (size_t)frame_num, pack_input->slice_idx);
 #endif
         //Send direct to PACK
         svt_jxs_post_full_object(output_wrapper_ptr);
+        i += slice_count;
     }
     return first;
 }

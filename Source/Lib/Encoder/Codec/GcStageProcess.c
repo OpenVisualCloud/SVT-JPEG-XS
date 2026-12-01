@@ -368,6 +368,67 @@ void precinct_component_calculate_dwt_V2(struct PictureControlSet* pcs_ptr, uint
     const int32_t* l5 = rct_lines_in[11];
     const int32_t* l6 = rct_lines_in[12];
 
+    /* Fused V2 vertical DWT + linear input scaling for interior planar precincts without NLT/RCT:
+     * - !is_packed: packed RGB and V210 unpack into scratch rows whose plane_buffer_in[8..12]
+     *   ownership differs from raw planar pointers, so packed formats stay on the unfused path.
+     * - has_fused_input: only take the fused path when the matching SIMD kernel (not the scalar C
+     *   fallback) is installed for this bit depth / MSB alignment. */
+    const uint8_t is_packed = (enc_common->colour_format > COLOUR_FORMAT_PACKED_MIN) &&
+        (enc_common->colour_format < COLOUR_FORMAT_PACKED_MAX);
+    const uint8_t msb_aligned = enc_common->picture_header_dynamic.hdr_input_msb_aligned && (input_bit_depth > 8);
+    const int has_fused_input = (input_bit_depth == 8)
+        ? (transform_vertical_loop_lf_hf_hf_line_x_input_8bit != transform_vertical_loop_lf_hf_hf_line_x_input_8bit_c)
+        : (msb_aligned
+               ? (transform_vertical_loop_lf_hf_hf_line_x_input_16bit_msb !=
+                  transform_vertical_loop_lf_hf_hf_line_x_input_16bit_msb_c)
+               : (transform_vertical_loop_lf_hf_hf_line_x_input_16bit != transform_vertical_loop_lf_hf_hf_line_x_input_16bit_c));
+    if (!is_packed && enc_common->picture_header_dynamic.hdr_Tnlt == 0 && !rct_lines_in[8] && !l3 && plane_height >= 7 &&
+        line_idx < 4 * ((plane_height - 3) / 4) && plane_buffer_in[8] && plane_buffer_in[9] && plane_buffer_in[10] &&
+        plane_buffer_in[11] && plane_buffer_in[12] && has_fused_input) {
+        const uint8_t shift_in = msb_aligned ? (uint8_t)(enc_common->picture_header_dynamic.hdr_Bw - 16)
+                                             : (uint8_t)(enc_common->picture_header_dynamic.hdr_Bw - input_bit_depth);
+        const int32_t offset_in = 1 << (enc_common->picture_header_dynamic.hdr_Bw - 1);
+
+        transform_V2_Hx_precinct_input(component,
+                                       component_enc,
+                                       transform_V0_Hn_sub_1,
+                                       pi->components[comp_id].decom_h,
+                                       line_idx,
+                                       plane_width,
+                                       plane_height,
+                                       plane_buffer_in[8],
+                                       plane_buffer_in[9],
+                                       plane_buffer_in[10],
+                                       plane_buffer_in[11],
+                                       plane_buffer_in[12],
+                                       input_bit_depth,
+                                       shift_in,
+                                       offset_in,
+                                       msb_aligned,
+                                       buffer_out_16bit,
+                                       enc_common->picture_header_dynamic.hdr_Fq,
+                                       buffers_dwt_per_component->V2[comp_id].buffer_prev,
+                                       buffers_dwt_tmp->V2.buffer_next,
+                                       buffers_dwt_per_component->V2[comp_id].buffer_on_place,
+                                       buffers_dwt_tmp->buffer_tmp);
+
+        /* On the last interior precinct before the bottom-boundary precinct, populate V2.line_2
+         * with scaled line (line_idx + 6) so the next precinct's unfused bottom-edge path has
+         * the exact same carry-over line it expects. */
+        if (line_idx + 4 >= 4 * ((plane_height - 3) / 4)) {
+            nlt_input_scaling_line(plane_buffer_in[12],
+                                   buffers_dwt_per_component->V2[comp_id].line_2,
+                                   plane_width,
+                                   &enc_common->picture_header_dynamic,
+                                   input_bit_depth);
+        }
+
+        int32_t* tmp = buffers_dwt_per_component->V2[comp_id].buffer_prev;
+        buffers_dwt_per_component->V2[comp_id].buffer_prev = buffers_dwt_tmp->V2.buffer_next;
+        buffers_dwt_tmp->V2.buffer_next = tmp;
+        return;
+    }
+
     if ((line_idx + 3) < plane_height && !l3) {
         nlt_input_scaling_line(
             plane_buffer_in[9], buffers_dwt_tmp->V2.line_3, plane_width, &enc_common->picture_header_dynamic, input_bit_depth);
@@ -518,10 +579,29 @@ void mct_forward_rct_prepass_planar(struct PictureControlSet* pcs_ptr, uint32_t 
             int32_t* dst2 = rct_scaled_lines + ((size_t)2 * 13 + ring) * plane_width;
 
             if (rct_scaled_lines_tag[ring] != abs_line_idx) {
-                nlt_input_scaling_line(raw_ptrs[0][k], dst0, plane_width, &enc_common->picture_header_dynamic, input_bit_depth);
-                nlt_input_scaling_line(raw_ptrs[1][k], dst1, plane_width, &enc_common->picture_header_dynamic, input_bit_depth);
-                nlt_input_scaling_line(raw_ptrs[2][k], dst2, plane_width, &enc_common->picture_header_dynamic, input_bit_depth);
-                forward_rct_line_rtcd(dst0, dst1, dst2, plane_width);
+                if (enc_common->picture_header_dynamic.hdr_Tnlt == 0 && input_bit_depth <= 8 &&
+                    linear_input_scaling_rct_8bit != linear_input_scaling_rct_8bit_c) {
+                    const uint8_t shift_in = (uint8_t)(enc_common->picture_header_dynamic.hdr_Bw - input_bit_depth);
+                    const int32_t offset_in = 1 << (enc_common->picture_header_dynamic.hdr_Bw - 1);
+                    linear_input_scaling_rct_8bit((const uint8_t*)raw_ptrs[0][k],
+                                                  (const uint8_t*)raw_ptrs[1][k],
+                                                  (const uint8_t*)raw_ptrs[2][k],
+                                                  dst0,
+                                                  dst1,
+                                                  dst2,
+                                                  plane_width,
+                                                  shift_in,
+                                                  offset_in);
+                }
+                else {
+                    nlt_input_scaling_line(
+                        raw_ptrs[0][k], dst0, plane_width, &enc_common->picture_header_dynamic, input_bit_depth);
+                    nlt_input_scaling_line(
+                        raw_ptrs[1][k], dst1, plane_width, &enc_common->picture_header_dynamic, input_bit_depth);
+                    nlt_input_scaling_line(
+                        raw_ptrs[2][k], dst2, plane_width, &enc_common->picture_header_dynamic, input_bit_depth);
+                    forward_rct_line_rtcd(dst0, dst1, dst2, plane_width);
+                }
                 rct_scaled_lines_tag[ring] = abs_line_idx;
             }
 
@@ -821,6 +901,14 @@ void precinct_calculate_data(struct PictureControlSet* pcs_ptr, precinct_enc_t* 
                              struct precinct_calc_dwt_buff_per_component* buffers_dwt_per_component, uint32_t prec_idx_in_slice) {
     svt_jpeg_xs_encoder_common_t* enc_common = pcs_ptr->enc_common;
     pi_t* pi = &enc_common->pi;
+    /* Reuse live V1/V2 DWT carry-over buffers across a slice boundary when this worker just
+     * finished precinct->prec_idx - 1 of the exact same frame (verified by frame_number, pcs_ptr,
+     * and data_yuv[0] to guard against recycled PCS objects or reconfigured frames). */
+    const uint8_t can_reuse_dwt_state = (enc_common->cpu_profile == CPU_PROFILE_LOW_LATENCY) &&
+        buffers_dwt_per_component->state_valid && (buffers_dwt_per_component->state_frame_number == pcs_ptr->frame_number) &&
+        (buffers_dwt_per_component->state_pcs == pcs_ptr) &&
+        (buffers_dwt_per_component->state_data_yuv0 == pcs_ptr->enc_input.image.data_yuv[0]) &&
+        (buffers_dwt_per_component->state_next_prec_idx == precinct->prec_idx);
 
     //packed input image support
     if (pcs_ptr->enc_common->colour_format > COLOUR_FORMAT_PACKED_MIN &&
@@ -832,7 +920,7 @@ void precinct_calculate_data(struct PictureControlSet* pcs_ptr, precinct_enc_t* 
         const uint32_t line_idx = precinct->prec_idx * pi->components[0].precinct_height;
         void* plane_buffer_in[3][13] = {0};
         const int32_t* no_rct_lines[13] = {0}; //Encoder-side RCT (Cpih=1) is planar-only; packed input never has precomputed lines.
-        if (prec_idx_in_slice == 0 && pi->decom_v != 0) {
+        if (prec_idx_in_slice == 0 && pi->decom_v != 0 && !can_reuse_dwt_state) {
             set_packed_input_pointers_precalc(
                 line_idx, plane_buffer_in, pcs_ptr, buffers_dwt_tmp->buffer_unpacked_color_formats, packed_to_planar_fn);
 
@@ -924,7 +1012,7 @@ void precinct_calculate_data(struct PictureControlSet* pcs_ptr, precinct_enc_t* 
             const uint32_t line_idx = precinct->prec_idx * pi->components[c].precinct_height;
             set_planar_input_pointers(line_idx, plane_buffer_in, pcs_ptr, c);
 
-            if ((enc_common->cpu_profile == CPU_PROFILE_LOW_LATENCY) && (prec_idx_in_slice == 0)) {
+            if ((enc_common->cpu_profile == CPU_PROFILE_LOW_LATENCY) && (prec_idx_in_slice == 0) && !can_reuse_dwt_state) {
                 //Precalculate only for first precinct in slice, then reuse common data for DWT
                 if (pi->components[c].decom_v == 1) {
                     precinct_component_calculate_dwt_V1_precalculate_slice(
@@ -994,9 +1082,17 @@ void precinct_calculate_data(struct PictureControlSet* pcs_ptr, precinct_enc_t* 
             }
         }
     }
+    if (enc_common->cpu_profile == CPU_PROFILE_LOW_LATENCY) {
+        buffers_dwt_per_component->state_valid = 1;
+        buffers_dwt_per_component->state_frame_number = pcs_ptr->frame_number;
+        buffers_dwt_per_component->state_pcs = pcs_ptr;
+        buffers_dwt_per_component->state_data_yuv0 = pcs_ptr->enc_input.image.data_yuv[0];
+        buffers_dwt_per_component->state_next_prec_idx = precinct->prec_idx + 1;
+    }
 }
 
 SvtJxsErrorType_t buffers_components_allocate(struct precinct_calc_dwt_buff_per_component* buffers_dwt_per_component, pi_t* pi) {
+    buffers_dwt_per_component->state_valid = 0;
     uint8_t decom_V1_exist = 0;
     uint8_t decom_V2_exist = 0;
     for (uint32_t i = 0; i < pi->comps_num; ++i) {

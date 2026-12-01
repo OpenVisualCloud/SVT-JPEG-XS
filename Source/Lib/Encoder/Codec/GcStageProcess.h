@@ -25,6 +25,13 @@ struct precinct_calc_dwt_buff_per_component {
         int32_t* buffer_prev;     //(width + 1);
         int32_t* buffer_on_place; //(3*width/2)
     } V2[MAX_COMPONENTS_NUM];
+    /* Tracks live V1/V2 DWT state across consecutive slices handled by the same worker thread
+     * so slice s+1 can continue directly from slice s without running precalculate_slice. */
+    uint8_t state_valid;
+    uint64_t state_frame_number;
+    const void* state_pcs;
+    const void* state_data_yuv0;
+    uint32_t state_next_prec_idx;
 };
 
 /*This data can be override between precincts*/

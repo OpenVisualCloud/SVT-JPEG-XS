@@ -372,6 +372,45 @@ void transform_vertical_loop_lf_hf_hf_line_x_c(uint32_t width, int32_t* out_lf, 
     }
 }
 
+void transform_vertical_loop_lf_hf_hf_line_x_input_8bit_c(uint32_t width, int32_t* out_lf, int32_t* out_hf,
+                                                          const int32_t* in_hf_prev, const uint8_t* line_0, const uint8_t* line_1,
+                                                          const uint8_t* line_2, uint8_t shift, int32_t offset) {
+    for (uint32_t i = 0; i < width; i++) {
+        const int32_t l0 = (int32_t)((uint32_t)line_0[i] << shift) - offset;
+        const int32_t l1 = (int32_t)((uint32_t)line_1[i] << shift) - offset;
+        const int32_t l2 = (int32_t)((uint32_t)line_2[i] << shift) - offset;
+        out_hf[i] = l1 - ((l0 + l2) >> 1);
+        out_lf[i] = l0 + ((in_hf_prev[i] + out_hf[i] + 2) >> 2);
+    }
+}
+
+void transform_vertical_loop_lf_hf_hf_line_x_input_16bit_c(uint32_t width, int32_t* out_lf, int32_t* out_hf,
+                                                           const int32_t* in_hf_prev, const uint16_t* line_0,
+                                                           const uint16_t* line_1, const uint16_t* line_2, uint8_t shift,
+                                                           int32_t offset, uint8_t bit_depth) {
+    const uint16_t input_mask = (uint16_t)((1u << bit_depth) - 1u);
+    for (uint32_t i = 0; i < width; i++) {
+        const int32_t l0 = (int32_t)(((uint32_t)(line_0[i] & input_mask)) << shift) - offset;
+        const int32_t l1 = (int32_t)(((uint32_t)(line_1[i] & input_mask)) << shift) - offset;
+        const int32_t l2 = (int32_t)(((uint32_t)(line_2[i] & input_mask)) << shift) - offset;
+        out_hf[i] = l1 - ((l0 + l2) >> 1);
+        out_lf[i] = l0 + ((in_hf_prev[i] + out_hf[i] + 2) >> 2);
+    }
+}
+
+void transform_vertical_loop_lf_hf_hf_line_x_input_16bit_msb_c(uint32_t width, int32_t* out_lf, int32_t* out_hf,
+                                                               const int32_t* in_hf_prev, const uint16_t* line_0,
+                                                               const uint16_t* line_1, const uint16_t* line_2, uint8_t shift,
+                                                               int32_t offset) {
+    for (uint32_t i = 0; i < width; i++) {
+        const int32_t l0 = (int32_t)((uint32_t)line_0[i] << shift) - offset;
+        const int32_t l1 = (int32_t)((uint32_t)line_1[i] << shift) - offset;
+        const int32_t l2 = (int32_t)((uint32_t)line_2[i] << shift) - offset;
+        out_hf[i] = l1 - ((l0 + l2) >> 1);
+        out_lf[i] = l0 + ((in_hf_prev[i] + out_hf[i] + 2) >> 2);
+    }
+}
+
 void transform_vertical_loop_lf_hf_hf_line_last_even_c(uint32_t width, int32_t* out_lf, int32_t* out_hf,
                                                        const int32_t* in_hf_prev, const int32_t* line_0, const int32_t* line_1) {
     for (uint32_t i = 0; i < width; i++) {
@@ -1134,6 +1173,154 @@ void transform_V2_Hx_precinct(const pi_component_t* const component, const pi_en
                              in_tmp_0123_line_prev,
                              out_ptr_0123_line1,
                              out_tmp_0123_line_next, //LF again transformation Vertical
+                             buffer_out_16bit,
+                             param_out_Fq,
+                             in_tmp_line_V1_HF_prev,
+                             out_tmp_line_V1_HF_next,
+                             buffer_tmp_v1);
+}
+
+void transform_V2_Hx_precinct_input(const pi_component_t* const component, const pi_enc_component_t* const component_enc,
+                                    transform_V0_ptr_t transform_V0_Hn_sub_1, uint8_t decom_h, uint32_t line_idx, uint32_t width,
+                                    uint32_t height, const void* raw_2, const void* raw_3, const void* raw_4, const void* raw_5,
+                                    const void* raw_6, uint8_t input_bit_depth, uint8_t shift_in, int32_t offset_in,
+                                    uint8_t msb_aligned, uint16_t* buffer_out_16bit, uint8_t param_out_Fq, int32_t* buffer_prev,
+                                    int32_t* buffer_next, int32_t* buffer_on_place, int32_t* buffer_tmp) {
+    assert(height >= 7);
+    assert((line_idx % 4) == 0);
+    assert(line_idx < 4 * ((height - 3) / 4));
+    (void)height;
+
+    uint8_t bands_num = 5 + decom_h;
+    uint8_t band_start_down = bands_num - 2;
+    uint8_t band_start_up_right = bands_num - 3;
+    uint32_t heigh_0123_4 = component->bands[bands_num - 3].height;
+    uint32_t width_0123_5 = component->bands[band_start_down].width;
+    uint32_t width_4 = component->bands[band_start_up_right].width;
+    uint32_t offset_4 = component_enc->bands[band_start_up_right].coeff_buff_tmp_pos_offset_16bit;
+
+    int32_t shift_out = param_out_Fq;
+    int32_t offset_out = param_out_Fq ? (1 << (param_out_Fq - 1)) : 0;
+
+    int32_t* in_tmp_line_56_HF_prev_on_place = buffer_on_place;
+    int32_t* out_tmp_4_32bit_on_place = buffer_on_place + width;
+
+    int32_t* buffer_tmp_01234_lf_line = buffer_tmp;
+    int32_t* out_tmp_line_56_HF_next_local = buffer_tmp + width;
+    int32_t* buffer_tmp_v1 = buffer_tmp + 2 * width;
+    int32_t* out_ptr_0123_line1 = buffer_tmp + 2 * width + width * 5 / 2;
+
+    int32_t* in_tmp_line_V1_HF_prev = buffer_prev;
+    int32_t* in_tmp_0123_line_prev = buffer_prev + (width + 1) / 2;
+    int32_t* out_tmp_line_V1_HF_next = buffer_next;
+    int32_t* out_tmp_0123_line_next = buffer_next + (width + 1) / 2;
+
+    transform_V2_H1_down_line_convert_output(component,
+                                             component_enc,
+                                             in_tmp_line_56_HF_prev_on_place,
+                                             buffer_out_16bit,
+                                             param_out_Fq,
+                                             0,
+                                             width,
+                                             band_start_down,
+                                             buffer_tmp_v1);
+    image_shift(buffer_out_16bit + offset_4 + 0 * width_4, out_tmp_4_32bit_on_place, width_4, shift_out, offset_out);
+
+    if (input_bit_depth <= 8) {
+        transform_vertical_loop_lf_hf_hf_line_x_input_8bit(width,
+                                                           buffer_tmp_01234_lf_line,
+                                                           out_tmp_line_56_HF_next_local,
+                                                           in_tmp_line_56_HF_prev_on_place,
+                                                           (const uint8_t*)raw_2,
+                                                           (const uint8_t*)raw_3,
+                                                           (const uint8_t*)raw_4,
+                                                           shift_in,
+                                                           offset_in);
+    }
+    else if (msb_aligned) {
+        transform_vertical_loop_lf_hf_hf_line_x_input_16bit_msb(width,
+                                                                buffer_tmp_01234_lf_line,
+                                                                out_tmp_line_56_HF_next_local,
+                                                                in_tmp_line_56_HF_prev_on_place,
+                                                                (const uint16_t*)raw_2,
+                                                                (const uint16_t*)raw_3,
+                                                                (const uint16_t*)raw_4,
+                                                                shift_in,
+                                                                offset_in);
+    }
+    else {
+        transform_vertical_loop_lf_hf_hf_line_x_input_16bit(width,
+                                                            buffer_tmp_01234_lf_line,
+                                                            out_tmp_line_56_HF_next_local,
+                                                            in_tmp_line_56_HF_prev_on_place,
+                                                            (const uint16_t*)raw_2,
+                                                            (const uint16_t*)raw_3,
+                                                            (const uint16_t*)raw_4,
+                                                            shift_in,
+                                                            offset_in,
+                                                            input_bit_depth);
+    }
+
+    transform_V2_H1_down_line_convert_output(component,
+                                             component_enc,
+                                             out_tmp_line_56_HF_next_local,
+                                             buffer_out_16bit,
+                                             param_out_Fq,
+                                             1,
+                                             width,
+                                             band_start_down,
+                                             buffer_tmp_v1);
+
+    dwt_horizontal_line(out_ptr_0123_line1, out_tmp_4_32bit_on_place, buffer_tmp_01234_lf_line, width);
+    image_shift(buffer_out_16bit + offset_4 + 1 * width_4, out_tmp_4_32bit_on_place, width_4, shift_out, offset_out);
+
+    if (input_bit_depth <= 8) {
+        transform_vertical_loop_lf_hf_hf_line_x_input_8bit(width,
+                                                           buffer_tmp_01234_lf_line,
+                                                           in_tmp_line_56_HF_prev_on_place,
+                                                           out_tmp_line_56_HF_next_local,
+                                                           (const uint8_t*)raw_4,
+                                                           (const uint8_t*)raw_5,
+                                                           (const uint8_t*)raw_6,
+                                                           shift_in,
+                                                           offset_in);
+    }
+    else if (msb_aligned) {
+        transform_vertical_loop_lf_hf_hf_line_x_input_16bit_msb(width,
+                                                                buffer_tmp_01234_lf_line,
+                                                                in_tmp_line_56_HF_prev_on_place,
+                                                                out_tmp_line_56_HF_next_local,
+                                                                (const uint16_t*)raw_4,
+                                                                (const uint16_t*)raw_5,
+                                                                (const uint16_t*)raw_6,
+                                                                shift_in,
+                                                                offset_in);
+    }
+    else {
+        transform_vertical_loop_lf_hf_hf_line_x_input_16bit(width,
+                                                            buffer_tmp_01234_lf_line,
+                                                            in_tmp_line_56_HF_prev_on_place,
+                                                            out_tmp_line_56_HF_next_local,
+                                                            (const uint16_t*)raw_4,
+                                                            (const uint16_t*)raw_5,
+                                                            (const uint16_t*)raw_6,
+                                                            shift_in,
+                                                            offset_in,
+                                                            input_bit_depth);
+    }
+
+    dwt_horizontal_line(out_tmp_0123_line_next, out_tmp_4_32bit_on_place, buffer_tmp_01234_lf_line, width);
+
+    transform_V1_Hx_precinct(component,
+                             component_enc,
+                             transform_V0_Hn_sub_1,
+                             decom_h - 1,
+                             (line_idx / 2),
+                             width_0123_5,
+                             heigh_0123_4,
+                             in_tmp_0123_line_prev,
+                             out_ptr_0123_line1,
+                             out_tmp_0123_line_next,
                              buffer_out_16bit,
                              param_out_Fq,
                              in_tmp_line_V1_HF_prev,
