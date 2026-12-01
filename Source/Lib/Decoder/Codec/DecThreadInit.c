@@ -158,7 +158,13 @@ static void send_slices_tasks(svt_jpeg_xs_decoder_api_prv_t* dec_api_prv, TaskIn
 
     reset_frame_sync(dec_api_prv, dec_ctx);
 
-    for (uint32_t slice = 0; slice < pi->slice_num; slice++) {
+    /* Batch up to DEC_SLICE_BATCH_MAX consecutive slices per worker task in frame mode when slice
+     * threads perform boundary IDWT themselves (sync_slices_idwt) and the frame has enough slices
+     * to keep worker threads busy. Batching cuts FIFO round-trips and lets each worker reuse its
+     * live vertical IDWT state across consecutive slices without boundary recalculation. */
+    const uint32_t batch_size = (dec_ctx->sync_slices_idwt && pi->slice_num >= 8) ? DEC_SLICE_BATCH_MAX : 1u;
+
+    for (uint32_t slice = 0; slice < pi->slice_num;) {
         /*Get Wrapper output*/
         ObjectWrapper_t* universal_wrapper_ptr = NULL;
         SvtJxsErrorType_t err = svt_jxs_get_empty_object(dec_api_prv->universal_producer_fifo_ptr, &universal_wrapper_ptr);
@@ -169,53 +175,69 @@ static void send_slices_tasks(svt_jpeg_xs_decoder_api_prv_t* dec_api_prv, TaskIn
         buffer_output->wrapper_ptr_decoder_ctx = wrapper_ptr_decoder_ctx;
         buffer_output->image_buffer = *image_buffer;
         buffer_output->bitstream_buf = input_buffer_ptr->dec_input.bitstream.buffer + offset;
-        buffer_output->bitstream_buf_size = input_buffer_ptr->dec_input.bitstream.used_size - offset;
         buffer_output->slice_id = slice;
-        uint32_t frame_bitstream_size = header_size;
 
-        uint32_t out_slice_size;
-        int32_t ret = get_slice_size(
-            &dec_ctx->dec_common->pi, buffer_output->bitstream_buf, buffer_output->bitstream_buf_size, slice, &out_slice_size);
-        if (!ret) {
-            //Limit the slice thread to this slice, as in packet mode, instead of the rest of the frame
-            buffer_output->bitstream_buf_size = out_slice_size;
-            offset += out_slice_size;
-            if (slice + 1 == pi->slice_num) {
-                if (offset + 1 < input_buffer_ptr->dec_input.bitstream.used_size) {
-                    uint16_t val = get_16_bits(input_buffer_ptr->dec_input.bitstream.buffer + offset);
-                    if (val != CODESTREAM_EOC) {
-                        ret = SvtJxsErrorDecoderInvalidBitstream;
+        uint32_t count = 0;
+        size_t total_batch_bytes = 0;
+        int32_t ret = 0;
+        const uint32_t max_count = MIN(batch_size, pi->slice_num - slice);
+
+        for (uint32_t b = 0; b < max_count; b++) {
+            const uint32_t cur_slice = slice + b;
+            const uint8_t* slice_buf = input_buffer_ptr->dec_input.bitstream.buffer + offset;
+            const size_t avail_size = input_buffer_ptr->dec_input.bitstream.used_size - offset;
+            uint32_t out_slice_size = 0;
+            ret = get_slice_size(&dec_ctx->dec_common->pi, slice_buf, avail_size, cur_slice, &out_slice_size);
+            if (!ret) {
+                //Limit the slice thread to this slice, as in packet mode, instead of the rest of the frame
+                buffer_output->slice_sizes[b] = out_slice_size;
+                total_batch_bytes += out_slice_size;
+                offset += out_slice_size;
+                if (cur_slice + 1 == pi->slice_num) {
+                    if (offset + 1 < input_buffer_ptr->dec_input.bitstream.used_size) {
+                        uint16_t val = get_16_bits(input_buffer_ptr->dec_input.bitstream.buffer + offset);
+                        if (val != CODESTREAM_EOC) {
+                            ret = SvtJxsErrorDecoderInvalidBitstream;
+                        }
                     }
-                }
-                else {
-                    ret = SvtJxsErrorDecoderBitstreamTooShort;
-                }
-                if (!ret) {
-                    frame_bitstream_size = offset + 2;
+                    else {
+                        ret = SvtJxsErrorDecoderBitstreamTooShort;
+                    }
+                    if (!ret) {
+                        uint32_t frame_bitstream_size = offset + 2;
 
-                    if (dec_ctx->picture_header_dynamic.hdr_Lcod != 0 &&
-                        dec_ctx->picture_header_dynamic.hdr_Lcod != frame_bitstream_size) {
-                        if (dec_api_prv->verbose >= VERBOSE_ERRORS) {
-                            SVT_WARN(
-                                "Warning: Frame decoded but may be broken! Decoded different stream size than expected from "
-                                "header get=%u, expected=%u\n",
-                                frame_bitstream_size,
-                                dec_ctx->picture_header_dynamic.hdr_Lcod);
+                        if (dec_ctx->picture_header_dynamic.hdr_Lcod != 0 &&
+                            dec_ctx->picture_header_dynamic.hdr_Lcod != frame_bitstream_size) {
+                            if (dec_api_prv->verbose >= VERBOSE_ERRORS) {
+                                SVT_WARN(
+                                    "Warning: Frame decoded but may be broken! Decoded different stream size than expected from "
+                                    "header get=%u, expected=%u\n",
+                                    frame_bitstream_size,
+                                    dec_ctx->picture_header_dynamic.hdr_Lcod);
+                            }
                         }
                     }
                 }
             }
+            else {
+                buffer_output->slice_sizes[b] = 0;
+            }
+            count++;
+            if (ret) {
+                // Atomic: final thread reads this concurrently while processing earlier slices
+                SVT_ATOMIC_STORE32(&dec_ctx->sync_num_slices_to_receive, cur_slice + 1);
+                break;
+            }
         }
 
+        buffer_output->slice_count = count;
+        buffer_output->bitstream_buf_size = total_batch_bytes;
         buffer_output->frame_error = ret;
-        if (ret) {
-            // Atomic: final thread reads this concurrently while processing earlier slices
-            SVT_ATOMIC_STORE32(&dec_ctx->sync_num_slices_to_receive, slice + 1);
-        }
         svt_jxs_post_full_object(universal_wrapper_ptr);
         if (ret) {
             break;
         }
+        slice += count;
     }
 }
 
@@ -340,6 +362,8 @@ void* thread_init_stage_kernel(void* input_ptr) {
             /*Use wrapper output only to propagate error to Thread Final*/
             buffer_output->frame_error = ret;
             buffer_output->slice_id = 0;
+            buffer_output->slice_count = 1;
+            buffer_output->slice_sizes[0] = 0;
             SVT_ATOMIC_STORE32(&dec_ctx->sync_num_slices_to_receive, 1);
             svt_jxs_post_full_object(universal_wrapper_ptr);
         }
@@ -378,6 +402,8 @@ SvtJxsErrorType_t internal_svt_jpeg_xs_decoder_fail_partial_frame(svt_jpeg_xs_de
     buffer_output->bitstream_buf = dec_ctx->frame_bitstream_ptr + slice_scheduler_ctx->bytes_processed;
     buffer_output->bitstream_buf_size = 0;
     buffer_output->slice_id = slice_scheduler_ctx->slices_sent;
+    buffer_output->slice_count = 1;
+    buffer_output->slice_sizes[0] = 0;
     buffer_output->frame_error = SvtJxsErrorDecoderBitstreamTooShort;
 
     // Atomic: final thread reads this concurrently while processing earlier slices
@@ -488,6 +514,8 @@ SvtJxsErrorType_t internal_svt_jpeg_xs_decoder_send_packet(svt_jpeg_xs_decoder_a
         buffer_output->bitstream_buf = dec_ctx->frame_bitstream_ptr + slice_scheduler_ctx->bytes_processed;
         buffer_output->bitstream_buf_size = slice_size;
         buffer_output->slice_id = slice_scheduler_ctx->slices_sent;
+        buffer_output->slice_count = 1;
+        buffer_output->slice_sizes[0] = slice_size;
         buffer_output->frame_error = ret;
 
         if (ret) {

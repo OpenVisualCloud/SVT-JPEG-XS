@@ -232,6 +232,13 @@ SvtJxsErrorType_t unpack_data_avx512(bitstream_reader_t* bitstream, uint16_t* bu
         return SvtJxsErrorDecoderInvalidBitstream;
     }
     *precinct_bits_left -= (int32_t)(nib_sum * 4);
+    if (nib_sum == 0) {
+        memset(buf, 0, (size_t)w * sizeof(uint16_t));
+        if (sign_flag != 0 && leftover) {
+            *leftover_signs_num = 0;
+        }
+        return SvtJxsErrorNone;
+    }
 
     reader_short_t reader;
     reader.mem = (uint8_t*)(bitstream->mem) + bitstream->offset;
@@ -246,6 +253,360 @@ SvtJxsErrorType_t unpack_data_avx512(bitstream_reader_t* bitstream, uint16_t* bu
     }
     else {
         unpack_n_groups_nosign_avx512(gclis, gtli, &reader, buf, group_num, safe_bytes);
+        if (leftover) {
+            uint16_t buf_tmp[GROUP_SIZE];
+            unpack_n_groups_nosign_avx512(gclis + group_num, gtli, &reader, buf_tmp, 1, 0);
+            *leftover_signs_num = 0;
+            for (uint32_t leftover_id = leftover; leftover_id < GROUP_SIZE; leftover_id++) {
+                *leftover_signs_num += !!buf_tmp[leftover_id];
+            }
+            memcpy(buf + (size_t)group_num * GROUP_SIZE, buf_tmp, sizeof(uint16_t) * leftover);
+        }
+    }
+    bitstream->offset = (uint32_t)(reader.mem - bitstream->mem);
+    bitstream->bits_used = reader.bits_used;
+    return SvtJxsErrorNone;
+}
+
+/* Eight-group inverse bit-transpose using AVX-512 GFNI (exact inverse of pack_groups_gfni).
+ * Each qword of `all` holds 16 nibbles (nibble p in bits 4p..4p+3 = {c0[p], c1[p], c2[p], c3[p]},
+ * with nibble 15 carrying the 4 sign bits when has_sign is set). Reordering into rows
+ * M[k] = {plane(7-k), plane(15-k)} lets a single GF2P8AFFINEQB produce all four uint16_t
+ * coefficients in little-endian lane order directly, with signs in bit 15 and gtli shift applied. */
+TARGET_GFNI_BMI2 static INLINE __m512i unpack_gfni_transpose8(__m512i all) {
+    const __m512i swap_nib_mat = _mm512_set1_epi64((long long)0x1020408001020408ULL);
+    const __m512i shuf_hi = _mm512_broadcast_i32x4(_mm_setr_epi8(3, 3, 2, 2, 1, 1, 0, 0, 11, 11, 10, 10, 9, 9, 8, 8));
+    const __m512i shuf_lo = _mm512_broadcast_i32x4(_mm_setr_epi8(7, 7, 6, 6, 5, 5, 4, 4, 15, 15, 14, 14, 13, 13, 12, 12));
+    const __m512i low_nibs = _mm512_set1_epi8(0x0F);
+    const __m512i unpack_unit = _mm512_set1_epi64((long long)0x0110022004400880ULL);
+    const __mmask64 even_rows = 0x5555555555555555ULL;
+
+    const __m512i sw = _mm512_gf2p8affine_epi64_epi8(all, swap_nib_mat, 0);
+    const __m512i hi_nib = _mm512_mask_shuffle_epi8(_mm512_shuffle_epi8(sw, shuf_hi), even_rows, all, shuf_hi);
+    const __m512i lo_nib = _mm512_mask_shuffle_epi8(_mm512_shuffle_epi8(all, shuf_lo), even_rows, sw, shuf_lo);
+    const __m512i mat = _mm512_ternarylogic_epi64(lo_nib, hi_nib, low_nibs, 0xE4);
+    return _mm512_gf2p8affine_epi64_epi8(unpack_unit, mat, 0);
+}
+
+static SVT_ALWAYS_INLINE uint64_t dequant_deadzone_inv_sign_u64(uint64_t out, __m128i sign_mask_neg_128, __m128i gtli_move_128,
+                                                                __m128i zero_128) {
+    const __m128i v = _mm_cvtsi64_si128((long long)out);
+    const __m128i mag = _mm_and_si128(v, sign_mask_neg_128);
+    const __mmask8 nz = _mm_test_epi16_mask(mag, mag);
+    /* Use bitwise OR (matching Dequant.c deadzone |= gtli_move) rather than ADD so even corrupt
+     * streams with gcli > 15 whose lane shift overflows into bit (gtli - 1) stay bit-exact. */
+    const __m128i mag_dq = _mm_mask_mov_epi16(mag, nz, _mm_or_si128(mag, gtli_move_128));
+    const __mmask8 neg = _mm_movepi16_mask(v);
+    return (uint64_t)_mm_cvtsi128_si64(_mm_mask_sub_epi16(mag_dq, neg, zero_128, mag_dq));
+}
+
+TARGET_GFNI_BMI2_POPCNT static SVT_ALWAYS_INLINE void unpack_n_groups_avx512_gfni_impl(
+    uint8_t* gclis, uint8_t gtli, reader_short_t* r, uint16_t* buf, uint32_t n_groups, uint32_t safe_bytes,
+    const int has_sign, const int fuse_dq) {
+    uint8_t* const base = r->mem;
+    uint32_t nib = r->bits_used ? 1u : 0u;
+    uint32_t group = 0;
+
+    memset(buf, 0, (size_t)n_groups * GROUP_SIZE * sizeof(uint16_t));
+
+    const __m512i gtli_vec = _mm512_set1_epi8((char)gtli);
+    const __m128i gtli_vec128 = _mm_set1_epi8((char)gtli);
+    const __m128i gtli4_shift = _mm_cvtsi32_si128(4 * gtli);
+    /* Dual invariant for the fast path: size = gcli - gtli <= 14 (single 64-bit load even on odd
+     * nibble alignment) and gcli <= TRUNCATION_MAX (shifting planes left by 4*gtli never reaches
+     * sign nibble 15). Both hold iff gcli <= (gtli == 0 ? 14 : 15). */
+    const __m512i max_fast_gcli = _mm512_set1_epi8((char)(gtli == 0 ? 14u : TRUNCATION_MAX));
+    const __m512i zero = _mm512_setzero_si512();
+    const __m128i zero_128 = _mm_setzero_si128();
+    const __m512i one = _mm512_set1_epi64(1);
+    const __m512i sixty_four = _mm512_set1_epi64(64);
+    const __m512i top_nib_mask = _mm512_set1_epi64((long long)0xF000000000000000ULL);
+    const __m512i bswap64_mask = _mm512_broadcast_i32x4(_mm_setr_epi8(7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8));
+    const __m512i sign_mask_neg = _mm512_set1_epi16((short)(~BITSTREAM_MASK_SIGN));
+    const __m512i gtli_move_vec = _mm512_set1_epi16((short)((gtli > 0 && gtli <= TRUNCATION_MAX) ? (1u << (gtli - 1)) : 0u));
+    const __m128i sign_mask_neg_128 = _mm512_castsi512_si128(sign_mask_neg);
+    const __m128i gtli_move_128 = _mm512_castsi512_si128(gtli_move_vec);
+
+    while (group < n_groups) {
+        const uint32_t chunk = MIN(n_groups - group, 64u);
+        const __mmask64 valid = (chunk >= 64) ? ~(__mmask64)0 : (((__mmask64)1 << chunk) - 1);
+        const __m512i g_vec = _mm512_maskz_loadu_epi8(valid, gclis + group);
+        __mmask64 todo = _mm512_mask_cmpgt_epu8_mask(valid, g_vec, gtli_vec);
+        if (!todo) {
+            group += chunk;
+            continue;
+        }
+        const uint32_t active_cnt = (uint32_t)_mm_popcnt_u64(todo);
+        if (_mm512_mask_cmpgt_epu8_mask(valid, g_vec, max_fast_gcli) == 0 &&
+            ((nib + active_cnt * (14u + (uint32_t)has_sign)) >> 1) < safe_bytes) {
+            uint16_t* const dst = buf + (size_t)group * GROUP_SIZE;
+            const uint8_t* const g_ptr = gclis + group;
+
+            /* Very sparse 64-group chunk (<8 active): scalar BMI2 PEXT beats 8-group gather+GFNI setup. */
+            if (active_cnt < 8) {
+                while (todo) {
+                    const uint32_t k = svt_first_set_bit(todo);
+                    todo &= todo - 1;
+                    const uint32_t size = (uint32_t)g_ptr[k] - gtli;
+                    uint64_t out;
+                    if (has_sign) {
+                        uint64_t raw;
+                        memcpy(&raw, base + (nib >> 1), sizeof(raw));
+                        const uint64_t aligned = SVT_BSWAP64(raw) << ((nib & 1) * 4);
+                        const uint64_t signs = unpack_sign_spread[aligned >> 60];
+                        const uint64_t planes = (aligned << 4) >> (64 - 4 * size);
+                        out = unpack_planes_to_lanes(planes, gtli) | signs;
+                        if (fuse_dq) {
+                            out = dequant_deadzone_inv_sign_u64(out, sign_mask_neg_128, gtli_move_128, zero_128);
+                        }
+                    }
+                    else {
+                        out = unpack_planes_to_lanes(unpack_load_nibbles(base, nib, size), gtli);
+                    }
+                    memcpy(dst + (size_t)k * GROUP_SIZE, &out, sizeof(out));
+                    nib += size + (uint32_t)has_sign;
+                }
+                group += chunk;
+                continue;
+            }
+
+            for (uint32_t sub = 0; sub < chunk && todo; sub += 8, todo >>= 8) {
+                const uint8_t m8 = (uint8_t)(todo & 0xFFu);
+                if (!m8) {
+                    continue;
+                }
+                /* Run 8-group gather + GFNI transpose when at least 3 of 8 groups are active;
+                 * below 3 active groups, scalar BMI2 PEXT avoids gather/prefix-sum overhead. */
+                if (_mm_popcnt_u32(m8) >= 3) {
+                    const uint32_t rem = MIN(chunk - sub, 8u);
+                    const __mmask16 gmask = (__mmask16)((1u << rem) - 1);
+                    const __m128i planes8 = _mm_subs_epu8(_mm_maskz_loadu_epi8(gmask, g_ptr + sub), gtli_vec128);
+                    const __m512i sizes = _mm512_cvtepu8_epi64(planes8);
+                    const __m512i steps = has_sign ? _mm512_mask_add_epi64(zero, (__mmask8)m8, sizes, one) : sizes;
+
+                    /* Inclusive Hillis-Steele prefix sum over 8 qword lanes via VALIGNQ(7, 6, 4),
+                     * then shifted by 1 lane (VALIGNQ 7) for exclusive relative nibble offsets. */
+                    __m512i inc = _mm512_add_epi64(steps, _mm512_alignr_epi64(steps, zero, 7));
+                    inc = _mm512_add_epi64(inc, _mm512_alignr_epi64(inc, zero, 6));
+                    inc = _mm512_add_epi64(inc, _mm512_alignr_epi64(inc, zero, 4));
+                    const __m512i rel_nib = _mm512_alignr_epi64(inc, zero, 7);
+                    const uint32_t total_nibs = (uint32_t)_mm_extract_epi32(_mm512_extracti32x4_epi32(inc, 3), 2);
+
+                    const __m512i rel_a = _mm512_add_epi64(rel_nib, _mm512_set1_epi64((long long)(nib & 1u)));
+                    const __m256i byte_offs = _mm512_cvtepi64_epi32(_mm512_srli_epi64(rel_a, 1));
+                    const __m512i nib_shift = _mm512_slli_epi64(_mm512_and_si512(rel_a, one), 2);
+
+                    /* Masked gather zeroes inactive lanes in raw -> aligned == 0, and VPSRLVQ with
+                     * rshift == 64 also yields 0, so inactive groups stay zero without masking. */
+                    const __m512i raw = _mm512_mask_i32gather_epi64(zero, (__mmask8)m8, byte_offs, base + (nib >> 1), 1);
+                    const __m512i aligned = _mm512_sllv_epi64(_mm512_shuffle_epi8(raw, bswap64_mask), nib_shift);
+                    const __m512i rshift = _mm512_sub_epi64(sixty_four, _mm512_slli_epi64(sizes, 2));
+
+                    __m512i all;
+                    if (has_sign) {
+                        __m512i planes = _mm512_srlv_epi64(_mm512_slli_epi64(aligned, 4), rshift);
+                        if (gtli) {
+                            planes = _mm512_sll_epi64(planes, gtli4_shift);
+                        }
+                        all = _mm512_or_si512(planes, _mm512_and_si512(aligned, top_nib_mask));
+                    }
+                    else {
+                        __m512i planes = _mm512_srlv_epi64(aligned, rshift);
+                        if (gtli) {
+                            planes = _mm512_sll_epi64(planes, gtli4_shift);
+                        }
+                        all = planes;
+                    }
+                    __m512i out = unpack_gfni_transpose8(all);
+                    if (fuse_dq) {
+                        const __m512i mag = _mm512_and_si512(out, sign_mask_neg);
+                        const __mmask32 nz = _mm512_test_epi16_mask(mag, mag);
+                        const __m512i mag_dq = _mm512_mask_mov_epi16(mag, nz, _mm512_or_si512(mag, gtli_move_vec));
+                        const __mmask32 neg = _mm512_movepi16_mask(out);
+                        out = _mm512_mask_sub_epi16(mag_dq, neg, zero, mag_dq);
+                    }
+                    if (rem == 8) {
+                        _mm512_storeu_si512((void*)(dst + (size_t)sub * GROUP_SIZE), out);
+                    }
+                    else {
+                        _mm512_mask_storeu_epi64(dst + (size_t)sub * GROUP_SIZE, (__mmask8)gmask, out);
+                    }
+                    nib += total_nibs;
+                }
+                else {
+                    uint32_t m = m8;
+                    while (m) {
+                        const uint32_t k = sub + svt_first_set_bit(m);
+                        m &= m - 1;
+                        const uint32_t size = (uint32_t)g_ptr[k] - gtli;
+                        uint64_t out;
+                        if (has_sign) {
+                            uint64_t raw;
+                            memcpy(&raw, base + (nib >> 1), sizeof(raw));
+                            const uint64_t aligned = SVT_BSWAP64(raw) << ((nib & 1) * 4);
+                            const uint64_t signs = unpack_sign_spread[aligned >> 60];
+                            const uint64_t planes = (aligned << 4) >> (64 - 4 * size);
+                            out = unpack_planes_to_lanes(planes, gtli) | signs;
+                            if (fuse_dq) {
+                                out = dequant_deadzone_inv_sign_u64(out, sign_mask_neg_128, gtli_move_128, zero_128);
+                            }
+                        }
+                        else {
+                            out = unpack_planes_to_lanes(unpack_load_nibbles(base, nib, size), gtli);
+                        }
+                        memcpy(dst + (size_t)k * GROUP_SIZE, &out, sizeof(out));
+                        nib += size + (uint32_t)has_sign;
+                    }
+                }
+            }
+            group += chunk;
+            continue;
+        }
+        while (todo) {
+            const uint32_t k = svt_first_set_bit(todo);
+            const uint32_t size = (uint32_t)gclis[group + k] - gtli;
+            if (size > TRUNCATION_MAX || ((nib + (uint32_t)has_sign) >> 1) >= safe_bytes) {
+                group += k;
+                goto tail;
+            }
+            uint64_t out;
+            if (has_sign) {
+                uint64_t raw;
+                memcpy(&raw, base + (nib >> 1), sizeof(raw));
+                const uint64_t aligned = SVT_BSWAP64(raw) << ((nib & 1) * 4);
+                const uint64_t signs = unpack_sign_spread[aligned >> 60];
+                const uint64_t planes = ((nib & 1) && size == TRUNCATION_MAX) ? unpack_load_nibbles(base, nib + 1, TRUNCATION_MAX)
+                                                                              : ((aligned << 4) >> (64 - 4 * size));
+                out = unpack_planes_to_lanes(planes, gtli) | signs;
+                if (fuse_dq) {
+                    out = dequant_deadzone_inv_sign_u64(out, sign_mask_neg_128, gtli_move_128, zero_128);
+                }
+            }
+            else {
+                out = unpack_planes_to_lanes(unpack_load_nibbles(base, nib, size), gtli);
+            }
+            memcpy(buf + (size_t)(group + k) * GROUP_SIZE, &out, sizeof(out));
+            nib += size + (uint32_t)has_sign;
+            todo &= todo - 1;
+        }
+        group += chunk;
+    }
+
+tail:
+    r->mem = base + (nib >> 1);
+    r->bits_used = (uint8_t)((nib & 1) * 4);
+    buf += (size_t)group * GROUP_SIZE;
+
+    for (; group < n_groups; group++) {
+        const int32_t size = (int32_t)gclis[group] - (int32_t)gtli;
+        if (size > 0) {
+            uint64_t signs = 0;
+            if (has_sign) {
+                signs = unpack_sign_spread[read_4_bits_align4_fast(r)];
+            }
+            const int32_t read_planes = (size > TRUNCATION_MAX) ? TRUNCATION_MAX : size;
+            uint64_t acc = 0;
+            for (int32_t i = 0; i < read_planes; i++) {
+                acc = (acc << 4) | read_4_bits_align4_fast(r);
+            }
+            uint64_t out = unpack_planes_to_lanes(acc, gtli) | signs;
+            if (fuse_dq) {
+                out = dequant_deadzone_inv_sign_u64(out, sign_mask_neg_128, gtli_move_128, zero_128);
+            }
+            memcpy(buf, &out, sizeof(out));
+        }
+        buf += GROUP_SIZE;
+    }
+}
+
+TARGET_GFNI_BMI2_POPCNT static void unpack_n_groups_avx512_gfni(uint8_t* gclis, uint8_t gtli, reader_short_t* r, uint16_t* buf,
+                                                                uint32_t n_groups, uint32_t safe_bytes) {
+    unpack_n_groups_avx512_gfni_impl(gclis, gtli, r, buf, n_groups, safe_bytes, 1, 0);
+}
+
+TARGET_GFNI_BMI2_POPCNT static void unpack_n_groups_nosign_avx512_gfni(uint8_t* gclis, uint8_t gtli, reader_short_t* r, uint16_t* buf,
+                                                                       uint32_t n_groups, uint32_t safe_bytes) {
+    unpack_n_groups_avx512_gfni_impl(gclis, gtli, r, buf, n_groups, safe_bytes, 0, 0);
+}
+
+TARGET_GFNI_BMI2_POPCNT static void unpack_n_groups_dq_avx512_gfni(uint8_t* gclis, uint8_t gtli, reader_short_t* r, uint16_t* buf,
+                                                                   uint32_t n_groups, uint32_t safe_bytes) {
+    unpack_n_groups_avx512_gfni_impl(gclis, gtli, r, buf, n_groups, safe_bytes, 1, 1);
+}
+
+SvtJxsErrorType_t unpack_data_dequant_inv_sign_avx512_gfni(bitstream_reader_t* bitstream, uint16_t* buf, uint32_t w,
+                                                           uint8_t* gclis, uint32_t group_size, uint8_t gtli,
+                                                           int32_t* precinct_bits_left) {
+    UNUSED(group_size);
+    assert(group_size == GROUP_SIZE);
+    assert((bitstream->bits_used == 0) || (bitstream->bits_used == 4));
+    const uint32_t group_num = w / GROUP_SIZE;
+    const uint32_t leftover = w % GROUP_SIZE;
+    const uint32_t total_groups = group_num + (leftover != 0);
+    const uint32_t safe_bytes = unpack_safe_byte_count(bitstream->size > bitstream->offset ? bitstream->size - bitstream->offset
+                                                                                           : 0);
+    const uint64_t nib_sum = unpack_budget_nibbles_avx512(gclis, total_groups, gtli, 1);
+    if (*precinct_bits_left < 0 || nib_sum * 4 > (uint64_t)*precinct_bits_left) {
+        return SvtJxsErrorDecoderInvalidBitstream;
+    }
+    *precinct_bits_left -= (int32_t)(nib_sum * 4);
+    if (nib_sum == 0) {
+        memset(buf, 0, (size_t)w * sizeof(uint16_t));
+        return SvtJxsErrorNone;
+    }
+
+    reader_short_t reader;
+    reader.mem = (uint8_t*)(bitstream->mem) + bitstream->offset;
+    reader.bits_used = bitstream->bits_used;
+    unpack_n_groups_dq_avx512_gfni(gclis, gtli, &reader, buf, group_num, safe_bytes);
+    if (leftover) {
+        uint16_t buf_tmp[GROUP_SIZE];
+        unpack_n_groups_dq_avx512_gfni(gclis + group_num, gtli, &reader, buf_tmp, 1, 0);
+        memcpy(buf + (size_t)group_num * GROUP_SIZE, buf_tmp, sizeof(uint16_t) * leftover);
+    }
+    bitstream->offset = (uint32_t)(reader.mem - bitstream->mem);
+    bitstream->bits_used = reader.bits_used;
+    return SvtJxsErrorNone;
+}
+
+SvtJxsErrorType_t unpack_data_avx512_gfni(bitstream_reader_t* bitstream, uint16_t* buf, uint32_t w, uint8_t* gclis,
+                                          uint32_t group_size, uint8_t gtli, uint8_t sign_flag, uint8_t* leftover_signs_num,
+                                          int32_t* precinct_bits_left) {
+    UNUSED(group_size);
+    assert(group_size == GROUP_SIZE);
+    assert((bitstream->bits_used == 0) || (bitstream->bits_used == 4));
+    const uint32_t group_num = w / GROUP_SIZE;
+    const uint32_t leftover = w % GROUP_SIZE;
+    const uint32_t total_groups = group_num + (leftover != 0);
+    const uint32_t safe_bytes = unpack_safe_byte_count(bitstream->size > bitstream->offset ? bitstream->size - bitstream->offset
+                                                                                           : 0);
+    const uint64_t nib_sum = (sign_flag == 0) ? unpack_budget_nibbles_avx512(gclis, total_groups, gtli, 1)
+                                              : unpack_budget_nibbles_avx512(gclis, total_groups, gtli, 0);
+    if (*precinct_bits_left < 0 || nib_sum * 4 > (uint64_t)*precinct_bits_left) {
+        return SvtJxsErrorDecoderInvalidBitstream;
+    }
+    *precinct_bits_left -= (int32_t)(nib_sum * 4);
+    if (nib_sum == 0) {
+        memset(buf, 0, (size_t)w * sizeof(uint16_t));
+        if (sign_flag != 0 && leftover) {
+            *leftover_signs_num = 0;
+        }
+        return SvtJxsErrorNone;
+    }
+
+    reader_short_t reader;
+    reader.mem = (uint8_t*)(bitstream->mem) + bitstream->offset;
+    reader.bits_used = bitstream->bits_used;
+    if (sign_flag == 0) {
+        unpack_n_groups_avx512_gfni(gclis, gtli, &reader, buf, group_num, safe_bytes);
+        if (leftover) {
+            uint16_t buf_tmp[GROUP_SIZE];
+            unpack_n_groups_avx512(gclis + group_num, gtli, &reader, buf_tmp, 1, 0);
+            memcpy(buf + (size_t)group_num * GROUP_SIZE, buf_tmp, sizeof(uint16_t) * leftover);
+        }
+    }
+    else {
+        unpack_n_groups_nosign_avx512_gfni(gclis, gtli, &reader, buf, group_num, safe_bytes);
         if (leftover) {
             uint16_t buf_tmp[GROUP_SIZE];
             unpack_n_groups_nosign_avx512(gclis + group_num, gtli, &reader, buf_tmp, 1, 0);

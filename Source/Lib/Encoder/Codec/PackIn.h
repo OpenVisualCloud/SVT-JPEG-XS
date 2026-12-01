@@ -22,6 +22,7 @@ typedef struct PackInput {
     DctorCall dctor;
     ObjectWrapper_t* pcs_wrapper_ptr;
     uint32_t slice_idx;
+    uint32_t slice_count;
     uint32_t slice_budget_bytes;
     uint32_t out_bytes_begin;
     uint32_t out_bytes_end;

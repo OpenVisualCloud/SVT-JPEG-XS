@@ -121,7 +121,8 @@ void setup_decoder_rtcd_internal(CPU_FLAGS flags) {
      * The test is on the host, not on the caller's request: a caller built
      * against an older header passes a mask with these bits clear, and it must
      * not lose AVX-512 on hardware that supports it. */
-    const CPU_FLAGS avx512_req = CPU_FLAGS_BMI2 | CPU_FLAGS_AVX512BW | CPU_FLAGS_AVX512DQ | CPU_FLAGS_AVX512VL;
+    const CPU_FLAGS avx512_req =
+        CPU_FLAGS_BMI2 | CPU_FLAGS_POPCNT | CPU_FLAGS_AVX512BW | CPU_FLAGS_AVX512DQ | CPU_FLAGS_AVX512VL;
     if ((host_flags & avx512_req) != avx512_req) {
         flags &= ~(CPU_FLAGS)CPU_FLAGS_AVX512F;
     }
@@ -162,14 +163,38 @@ void setup_decoder_rtcd_internal(CPU_FLAGS flags) {
                     inverse_rct_output_16bit_line_avx2,
                     inverse_rct_output_16bit_line_avx512);
     SET_AVX2_AVX512(unpack_data, unpack_data_c, unpack_data_avx2, unpack_data_avx512);
+    unpack_data_dequant_inv_sign = NULL;
 #ifdef ARCH_X86_64
-    /* unpack_data_avx2 spreads a group's planes with a nibble-split-and-movemask sequence;
-     * PEXT does the same spread in four instructions (see unpack_common.h), but needs BMI2.
-     * It is microcoded and slow on some older CPUs, so this only overrides the AVX2 pick -
-     * never AVX-512, which already uses PEXT - and only when the host (not just the requested
-     * tier) actually has BMI2. */
-    if ((flags & CPU_FLAGS_AVX2) && !(flags & CPU_FLAGS_AVX512F) && (host_flags & CPU_FLAGS_BMI2)) {
-        unpack_data = unpack_data_avx2_bmi2;
+    /* Decoder data-unpack dispatch beyond the baseline AVX2/AVX-512 kernels:
+     * - AVX2 + BMI2 + POPCNT: replaces nibble-split-and-movemask with GPR BMI2 PEXT (4 instructions
+     *   per group) plus L1-hot AVX2 dequant/inv_sign. When GFNI is also present, uses 256-bit VEX
+     *   GFNI 4-group bit-transpose for dense blocks with BMI2 PEXT fallback for sparse blocks.
+     * - AVX-512 + BMI2 + POPCNT + GFNI: 512-bit 8-group GFNI bit-transpose with fused deadzone
+     *   dequantization and sign restoration.
+     * - AVX-512 + BMI2 + POPCNT without GFNI (e.g. Skylake-X / Cascade Lake): keeps the AVX-512
+     *   standalone unpack_data and uses the BMI2+AVX2 fused unpack+dequant kernel when deadzone
+     *   fusion applies.
+     * Every extension is checked against host_flags (not only caller-requested flags) so older
+     * callers still benefit safely on capable hardware while incapable hosts never execute them. */
+    const CPU_FLAGS unpack_bmi2_req = CPU_FLAGS_BMI2 | CPU_FLAGS_POPCNT;
+    if ((flags & CPU_FLAGS_AVX2) && !(flags & CPU_FLAGS_AVX512F) && (host_flags & unpack_bmi2_req) == unpack_bmi2_req) {
+        if (host_has_gfni()) {
+            unpack_data = unpack_data_avx2_gfni;
+            unpack_data_dequant_inv_sign = unpack_data_dequant_inv_sign_avx2_gfni;
+        }
+        else {
+            unpack_data = unpack_data_avx2_bmi2;
+            unpack_data_dequant_inv_sign = unpack_data_dequant_inv_sign_avx2_bmi2;
+        }
+    }
+    if ((flags & CPU_FLAGS_AVX512F) && (host_flags & unpack_bmi2_req) == unpack_bmi2_req) {
+        if (host_has_gfni()) {
+            unpack_data = unpack_data_avx512_gfni;
+            unpack_data_dequant_inv_sign = unpack_data_dequant_inv_sign_avx512_gfni;
+        }
+        else {
+            unpack_data_dequant_inv_sign = unpack_data_dequant_inv_sign_avx2_bmi2;
+        }
     }
 #endif /* ARCH_X86_64 */
     SET_NEON(unpack_data, unpack_data_neon);
@@ -219,4 +244,19 @@ void setup_decoder_rtcd_internal(CPU_FLAGS flags) {
                     idwt_vertical_line_output_16bit_c,
                     idwt_vertical_line_output_16bit_avx2,
                     idwt_vertical_line_output_16bit_avx512);
+    /* Optional fused V2 vertical IDWT + inverse RCT + linear output scaling kernels.
+     * Left NULL on non-AVX2/AVX-512 targets; Decoder.c falls back to separate vertical IDWT
+     * followed by inverse_rct_output_{8,16}bit_line. */
+    idwt_vertical_line_rct_output_8bit = NULL;
+    idwt_vertical_line_rct_output_16bit = NULL;
+#ifdef ARCH_X86_64
+    if (flags & CPU_FLAGS_AVX512F) {
+        idwt_vertical_line_rct_output_8bit = idwt_vertical_line_rct_output_8bit_avx512;
+        idwt_vertical_line_rct_output_16bit = idwt_vertical_line_rct_output_16bit_avx512;
+    }
+    else if (flags & CPU_FLAGS_AVX2) {
+        idwt_vertical_line_rct_output_8bit = idwt_vertical_line_rct_output_8bit_avx2;
+        idwt_vertical_line_rct_output_16bit = idwt_vertical_line_rct_output_16bit_avx2;
+    }
+#endif /* ARCH_X86_64 */
 }

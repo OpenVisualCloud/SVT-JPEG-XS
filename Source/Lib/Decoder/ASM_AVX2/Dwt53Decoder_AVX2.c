@@ -9,77 +9,94 @@
 #include "Definitions.h"
 #include "Idwt.h"
 
+/* Interleave 8 even and 8 odd 32-bit samples into 16 contiguous int32_t outputs using two
+ * full 32-byte stores (replacing four 16-byte stores). */
+static SVT_ALWAYS_INLINE void idwt_horiz_store16_avx2(int32_t *out_ptr, __m256i even_m1, __m256i odd) {
+    const __m256i unpack1 = _mm256_unpacklo_epi32(even_m1, odd);
+    const __m256i unpack2 = _mm256_unpackhi_epi32(even_m1, odd);
+    _mm256_storeu_si256((__m256i *)(out_ptr + 0), _mm256_permute2x128_si256(unpack1, unpack2, 0x20));
+    _mm256_storeu_si256((__m256i *)(out_ptr + 8), _mm256_permute2x128_si256(unpack1, unpack2, 0x31));
+}
+
+/* Compile-time shift_mode specialization removes 2-uop variable-XMM vpslld from the common
+ * Fq=8 (lossy) and Fq=0 (lossless) paths:
+ *   shift_mode == 8 : Fq == 8 (immediate << 8 and << 6)
+ *   shift_mode == 0 : Fq == 0 (no left shift; keep (+2) >> 2 rounding)
+ *   shift_mode == 2 : Fq >= 2 (generic non-8; uses algebraic identity below)
+ *   shift_mode == 1 : Fq == 1 (immediate << 1 and (+2) >> 2 rounding)
+ * Algebraic identity for s >= 2: both hf1<<s and hf2<<s are multiples of 4, so the +2 rounding
+ * term never carries into bit 2 and ((hf1<<s + hf2<<s) + 2) >> 2 == (hf1 + hf2) << (s - 2). */
+static SVT_ALWAYS_INLINE void idwt_horiz_lf32_hf16_loop_avx2(const int32_t **lf_p, const int16_t **hf_p, int32_t **out_p,
+                                                             __m256i *prev_vec_p, int32_t simd_batch, uint8_t shift,
+                                                             const int shift_mode) {
+    const int32_t *lf_ptr = *lf_p;
+    const int16_t *hf_ptr = *hf_p;
+    int32_t *out_ptr = *out_p;
+    __m256i prev_vec = *prev_vec_p;
+    const __m256i two = _mm256_set1_epi32(2);
+    const uint8_t shift_m2 = (uint8_t)(shift - 2);
+
+    for (int32_t i = 0; i < simd_batch; i++) {
+        const __m256i lf_avx2 = _mm256_loadu_si256((const __m256i *)(lf_ptr + 1));
+        const __m256i hf1_raw = _mm256_cvtepi16_epi32(_mm_loadu_si128((const __m128i *)(hf_ptr)));
+        const __m256i hf2_raw = _mm256_cvtepi16_epi32(_mm_loadu_si128((const __m128i *)(hf_ptr + 1)));
+        __m256i hf1_avx2;
+        __m256i even;
+        if (shift_mode == 8) {
+            hf1_avx2 = _mm256_slli_epi32(hf1_raw, 8);
+            even = _mm256_sub_epi32(lf_avx2, _mm256_slli_epi32(_mm256_add_epi32(hf1_raw, hf2_raw), 6));
+        }
+        else if (shift_mode == 0) {
+            hf1_avx2 = hf1_raw;
+            even = _mm256_sub_epi32(lf_avx2, _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32(hf1_raw, hf2_raw), two), 2));
+        }
+        else if (shift_mode == 2) {
+            hf1_avx2 = _mm256_slli_epi32(hf1_raw, shift);
+            even = _mm256_sub_epi32(lf_avx2, _mm256_slli_epi32(_mm256_add_epi32(hf1_raw, hf2_raw), shift_m2));
+        }
+        else {
+            hf1_avx2 = _mm256_slli_epi32(hf1_raw, 1);
+            const __m256i hf2_avx2 = _mm256_slli_epi32(hf2_raw, 1);
+            even = _mm256_sub_epi32(lf_avx2, _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32(hf1_avx2, hf2_avx2), two), 2));
+        }
+        const __m256i shifted = _mm256_permute2x128_si256(prev_vec, even, 0x21);
+        const __m256i even_m1 = _mm256_alignr_epi8(even, shifted, 12);
+        const __m256i odd = _mm256_add_epi32(_mm256_srai_epi32(_mm256_add_epi32(even_m1, even), 1), hf1_avx2);
+        idwt_horiz_store16_avx2(out_ptr, even_m1, odd);
+
+        prev_vec = even;
+        out_ptr += 16;
+        lf_ptr += 8;
+        hf_ptr += 8;
+    }
+
+    *lf_p = lf_ptr;
+    *hf_p = hf_ptr;
+    *out_p = out_ptr;
+    *prev_vec_p = prev_vec;
+}
+
 void idwt_horizontal_line_lf32_hf16_avx2(const int32_t *lf_ptr, const int16_t *hf_ptr, int32_t *out_ptr, uint32_t len,
                                          uint8_t shift) {
     assert((len >= 2) && "[idwt_c()] ERROR: Length is too small!");
 
     /* UBSan fix: use LSHIFT32 to avoid UB when left-shifting negative wavelet coefficients. */
     int32_t prev_even = lf_ptr[0] - (((LSHIFT32(hf_ptr[0], shift)) + 1) >> 1);
-
-    const __m256i two = _mm256_set1_epi32(2);
-    /* The carry of the last even sample into the next block stays in a vector.
-     * It used to travel through a general purpose register - extract from the
-     * vector, then broadcast back - four extra operations per iteration for a
-     * single value. vperm2i128 plus vpalignr take the element straight out of
-     * the previous iteration's vector, so the previous "even" itself serves as
-     * the carry. */
     __m256i prev_vec = _mm256_set1_epi32(prev_even);
 
     int32_t simd_batch = (len - 2) / 16;
 
-    if (shift >= 2) {
-        const uint8_t shift_m2 = (uint8_t)(shift - 2);
-        for (int32_t i = 0; i < simd_batch; i++) {
-            const __m256i lf_avx2 = _mm256_loadu_si256((const __m256i *)(lf_ptr + 1));
-            const __m256i hf1_raw = _mm256_cvtepi16_epi32(_mm_loadu_si128((const __m128i *)(hf_ptr)));
-            const __m256i hf2_raw = _mm256_cvtepi16_epi32(_mm_loadu_si128((const __m128i *)(hf_ptr + 1)));
-            const __m256i hf1_avx2 = _mm256_slli_epi32(hf1_raw, shift);
-
-            const __m256i even = _mm256_sub_epi32(lf_avx2, _mm256_slli_epi32(_mm256_add_epi32(hf1_raw, hf2_raw), shift_m2));
-            const __m256i shifted = _mm256_permute2x128_si256(prev_vec, even, 0x21);
-            const __m256i even_m1 = _mm256_alignr_epi8(even, shifted, 12);
-            const __m256i odd = _mm256_add_epi32(_mm256_srai_epi32(_mm256_add_epi32(even_m1, even), 1), hf1_avx2);
-
-            const __m256i unpack1_avx2 = _mm256_unpacklo_epi32(even_m1, odd);
-            const __m256i unpack2_avx2 = _mm256_unpackhi_epi32(even_m1, odd);
-
-            _mm_storeu_si128((__m128i *)(out_ptr + 0), _mm256_castsi256_si128(unpack1_avx2));
-            _mm_storeu_si128((__m128i *)(out_ptr + 4), _mm256_castsi256_si128(unpack2_avx2));
-            _mm_storeu_si128((__m128i *)(out_ptr + 8), _mm256_extracti128_si256(unpack1_avx2, 0x1));
-            _mm_storeu_si128((__m128i *)(out_ptr + 12), _mm256_extracti128_si256(unpack2_avx2, 0x1));
-
-            prev_vec = even;
-            out_ptr += 16;
-            lf_ptr += 8;
-            hf_ptr += 8;
-        }
+    if (shift == 8) {
+        idwt_horiz_lf32_hf16_loop_avx2(&lf_ptr, &hf_ptr, &out_ptr, &prev_vec, simd_batch, 8, 8);
+    }
+    else if (shift == 0) {
+        idwt_horiz_lf32_hf16_loop_avx2(&lf_ptr, &hf_ptr, &out_ptr, &prev_vec, simd_batch, 0, 0);
+    }
+    else if (shift >= 2) {
+        idwt_horiz_lf32_hf16_loop_avx2(&lf_ptr, &hf_ptr, &out_ptr, &prev_vec, simd_batch, shift, 2);
     }
     else {
-        for (int32_t i = 0; i < simd_batch; i++) {
-            const __m256i lf_avx2 = _mm256_loadu_si256((const __m256i *)(lf_ptr + 1));
-            const __m256i hf1_avx2 = _mm256_slli_epi32(_mm256_cvtepi16_epi32(_mm_loadu_si128((const __m128i *)(hf_ptr))), shift);
-            const __m256i hf2_avx2 = _mm256_slli_epi32(_mm256_cvtepi16_epi32(_mm_loadu_si128((const __m128i *)(hf_ptr + 1))),
-                                                       shift);
-
-            __m256i even = _mm256_sub_epi32(lf_avx2,
-                                            _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32(hf1_avx2, hf2_avx2), two), 2));
-            const __m256i shifted = _mm256_permute2x128_si256(prev_vec, even, 0x21);
-            const __m256i even_m1 = _mm256_alignr_epi8(even, shifted, 12);
-            const __m256i odd = _mm256_add_epi32(_mm256_srai_epi32(_mm256_add_epi32(even_m1, even), 1), hf1_avx2);
-
-            const __m256i unpack1_avx2 = _mm256_unpacklo_epi32(even_m1, odd);
-            const __m256i unpack2_avx2 = _mm256_unpackhi_epi32(even_m1, odd);
-
-            _mm_storeu_si128((__m128i *)(out_ptr + 0), _mm256_castsi256_si128(unpack1_avx2));
-            _mm_storeu_si128((__m128i *)(out_ptr + 4), _mm256_castsi256_si128(unpack2_avx2));
-            _mm_storeu_si128((__m128i *)(out_ptr + 8), _mm256_extracti128_si256(unpack1_avx2, 0x1));
-            _mm_storeu_si128((__m128i *)(out_ptr + 12), _mm256_extracti128_si256(unpack2_avx2, 0x1));
-
-            prev_vec = even;
-            out_ptr += 16;
-            lf_ptr += 8;
-            hf_ptr += 8;
-        }
+        idwt_horiz_lf32_hf16_loop_avx2(&lf_ptr, &hf_ptr, &out_ptr, &prev_vec, simd_batch, 1, 1);
     }
     prev_even = _mm256_extract_epi32(prev_vec, 7);
     out_ptr[0] = prev_even;
@@ -100,77 +117,80 @@ void idwt_horizontal_line_lf32_hf16_avx2(const int32_t *lf_ptr, const int16_t *h
     }
 }
 
+static SVT_ALWAYS_INLINE void idwt_horiz_lf16_hf16_loop_avx2(const int16_t **lf_p, const int16_t **hf_p, int32_t **out_p,
+                                                             __m256i *prev_vec_p, int32_t simd_batch, uint8_t shift,
+                                                             const int shift_mode) {
+    const int16_t *lf_ptr = *lf_p;
+    const int16_t *hf_ptr = *hf_p;
+    int32_t *out_ptr = *out_p;
+    __m256i prev_vec = *prev_vec_p;
+    const __m256i two = _mm256_set1_epi32(2);
+    const uint8_t shift_m2 = (uint8_t)(shift - 2);
+
+    for (int32_t i = 0; i < simd_batch; i++) {
+        const __m256i lf_raw = _mm256_cvtepi16_epi32(_mm_loadu_si128((const __m128i *)(lf_ptr + 1)));
+        const __m256i hf1_raw = _mm256_cvtepi16_epi32(_mm_loadu_si128((const __m128i *)(hf_ptr)));
+        const __m256i hf2_raw = _mm256_cvtepi16_epi32(_mm_loadu_si128((const __m128i *)(hf_ptr + 1)));
+        __m256i hf1_avx2;
+        __m256i even;
+        if (shift_mode == 8) {
+            const __m256i lf_avx2 = _mm256_slli_epi32(lf_raw, 8);
+            hf1_avx2 = _mm256_slli_epi32(hf1_raw, 8);
+            even = _mm256_sub_epi32(lf_avx2, _mm256_slli_epi32(_mm256_add_epi32(hf1_raw, hf2_raw), 6));
+        }
+        else if (shift_mode == 0) {
+            hf1_avx2 = hf1_raw;
+            even = _mm256_sub_epi32(lf_raw, _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32(hf1_raw, hf2_raw), two), 2));
+        }
+        else if (shift_mode == 2) {
+            const __m256i lf_avx2 = _mm256_slli_epi32(lf_raw, shift);
+            hf1_avx2 = _mm256_slli_epi32(hf1_raw, shift);
+            even = _mm256_sub_epi32(lf_avx2, _mm256_slli_epi32(_mm256_add_epi32(hf1_raw, hf2_raw), shift_m2));
+        }
+        else {
+            const __m256i lf_avx2 = _mm256_slli_epi32(lf_raw, 1);
+            hf1_avx2 = _mm256_slli_epi32(hf1_raw, 1);
+            const __m256i hf2_avx2 = _mm256_slli_epi32(hf2_raw, 1);
+            even = _mm256_sub_epi32(lf_avx2, _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32(hf1_avx2, hf2_avx2), two), 2));
+        }
+        const __m256i shifted = _mm256_permute2x128_si256(prev_vec, even, 0x21);
+        const __m256i even_m1 = _mm256_alignr_epi8(even, shifted, 12);
+        const __m256i odd = _mm256_add_epi32(_mm256_srai_epi32(_mm256_add_epi32(even_m1, even), 1), hf1_avx2);
+        idwt_horiz_store16_avx2(out_ptr, even_m1, odd);
+
+        prev_vec = even;
+        out_ptr += 16;
+        lf_ptr += 8;
+        hf_ptr += 8;
+    }
+
+    *lf_p = lf_ptr;
+    *hf_p = hf_ptr;
+    *out_p = out_ptr;
+    *prev_vec_p = prev_vec;
+}
+
 void idwt_horizontal_line_lf16_hf16_avx2(const int16_t *lf_ptr, const int16_t *hf_ptr, int32_t *out_ptr, uint32_t len,
                                          uint8_t shift) {
     assert((len >= 2) && "[idwt_c()] ERROR: Length is too small!");
 
     /* UBSan fix: use LSHIFT32 to avoid UB when left-shifting negative wavelet coefficients. */
     int32_t prev_even = LSHIFT32(lf_ptr[0], shift) - (((LSHIFT32(hf_ptr[0], shift)) + 1) >> 1);
-
-    const __m256i two = _mm256_set1_epi32(2);
-    /* The carry of the last even sample into the next block stays in a vector.
-     * It used to travel through a general purpose register - extract from the
-     * vector, then broadcast back - four extra operations per iteration for a
-     * single value. vperm2i128 plus vpalignr take the element straight out of
-     * the previous iteration's vector, so the previous "even" itself serves as
-     * the carry. */
     __m256i prev_vec = _mm256_set1_epi32(prev_even);
 
     int32_t simd_batch = (len - 2) / 16;
 
-    if (shift >= 2) {
-        const uint8_t shift_m2 = (uint8_t)(shift - 2);
-        for (int32_t i = 0; i < simd_batch; i++) {
-            const __m256i lf_avx2 = _mm256_slli_epi32(_mm256_cvtepi16_epi32(_mm_loadu_si128((const __m128i *)(lf_ptr + 1))),
-                                                      shift);
-            const __m256i hf1_raw = _mm256_cvtepi16_epi32(_mm_loadu_si128((const __m128i *)(hf_ptr)));
-            const __m256i hf2_raw = _mm256_cvtepi16_epi32(_mm_loadu_si128((const __m128i *)(hf_ptr + 1)));
-            const __m256i hf1_avx2 = _mm256_slli_epi32(hf1_raw, shift);
-
-            const __m256i even = _mm256_sub_epi32(lf_avx2, _mm256_slli_epi32(_mm256_add_epi32(hf1_raw, hf2_raw), shift_m2));
-            const __m256i even_m1 = _mm256_alignr_epi8(even, _mm256_permute2x128_si256(prev_vec, even, 0x21), 12);
-            const __m256i odd = _mm256_add_epi32(_mm256_srai_epi32(_mm256_add_epi32(even_m1, even), 1), hf1_avx2);
-
-            const __m256i unpack1_avx2 = _mm256_unpacklo_epi32(even_m1, odd);
-            const __m256i unpack2_avx2 = _mm256_unpackhi_epi32(even_m1, odd);
-
-            _mm_storeu_si128((__m128i *)(out_ptr + 0), _mm256_castsi256_si128(unpack1_avx2));
-            _mm_storeu_si128((__m128i *)(out_ptr + 4), _mm256_castsi256_si128(unpack2_avx2));
-            _mm_storeu_si128((__m128i *)(out_ptr + 8), _mm256_extracti128_si256(unpack1_avx2, 0x1));
-            _mm_storeu_si128((__m128i *)(out_ptr + 12), _mm256_extracti128_si256(unpack2_avx2, 0x1));
-
-            prev_vec = even;
-            out_ptr += 16;
-            lf_ptr += 8;
-            hf_ptr += 8;
-        }
+    if (shift == 8) {
+        idwt_horiz_lf16_hf16_loop_avx2(&lf_ptr, &hf_ptr, &out_ptr, &prev_vec, simd_batch, 8, 8);
+    }
+    else if (shift == 0) {
+        idwt_horiz_lf16_hf16_loop_avx2(&lf_ptr, &hf_ptr, &out_ptr, &prev_vec, simd_batch, 0, 0);
+    }
+    else if (shift >= 2) {
+        idwt_horiz_lf16_hf16_loop_avx2(&lf_ptr, &hf_ptr, &out_ptr, &prev_vec, simd_batch, shift, 2);
     }
     else {
-        for (int32_t i = 0; i < simd_batch; i++) {
-            const __m256i lf_avx2 = _mm256_slli_epi32(_mm256_cvtepi16_epi32(_mm_loadu_si128((const __m128i *)(lf_ptr + 1))),
-                                                      shift);
-            const __m256i hf1_avx2 = _mm256_slli_epi32(_mm256_cvtepi16_epi32(_mm_loadu_si128((const __m128i *)(hf_ptr))), shift);
-            const __m256i hf2_avx2 = _mm256_slli_epi32(_mm256_cvtepi16_epi32(_mm_loadu_si128((const __m128i *)(hf_ptr + 1))),
-                                                       shift);
-
-            const __m256i even = _mm256_sub_epi32(
-                lf_avx2, _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32(hf1_avx2, hf2_avx2), two), 2));
-            const __m256i even_m1 = _mm256_alignr_epi8(even, _mm256_permute2x128_si256(prev_vec, even, 0x21), 12);
-            const __m256i odd = _mm256_add_epi32(_mm256_srai_epi32(_mm256_add_epi32(even_m1, even), 1), hf1_avx2);
-
-            const __m256i unpack1_avx2 = _mm256_unpacklo_epi32(even_m1, odd);
-            const __m256i unpack2_avx2 = _mm256_unpackhi_epi32(even_m1, odd);
-
-            _mm_storeu_si128((__m128i *)(out_ptr + 0), _mm256_castsi256_si128(unpack1_avx2));
-            _mm_storeu_si128((__m128i *)(out_ptr + 4), _mm256_castsi256_si128(unpack2_avx2));
-            _mm_storeu_si128((__m128i *)(out_ptr + 8), _mm256_extracti128_si256(unpack1_avx2, 0x1));
-            _mm_storeu_si128((__m128i *)(out_ptr + 12), _mm256_extracti128_si256(unpack2_avx2, 0x1));
-
-            prev_vec = even;
-            out_ptr += 16;
-            lf_ptr += 8;
-            hf_ptr += 8;
-        }
+        idwt_horiz_lf16_hf16_loop_avx2(&lf_ptr, &hf_ptr, &out_ptr, &prev_vec, simd_batch, 1, 1);
     }
     prev_even = _mm256_extract_epi32(prev_vec, 7);
     out_ptr[0] = prev_even;
@@ -457,80 +477,82 @@ void idwt_vertical_line_recalc_avx2(const int32_t *in_lf, const int32_t *in_hf0,
     }
 }
 
+/* Compile-time specialization on dzeta_imm (12 for Bw=20/8-bit, -1 for generic runtime shift)
+ * replaces 2-uop vpsrad ymm, xmm with 1-uop immediate vpsrad. When depth8 == 1, signed 32->16
+ * saturation (packs_epi32) followed by unsigned 16->8 saturation (packus_epi16) clamps directly
+ * to [0, 255] without a separate min(max_v) clamp. */
+static SVT_ALWAYS_INLINE uint32_t idwt_vert_out_8bit_loop_avx2(const int32_t *in_lf, const int32_t *in_hf0, const int32_t *in_hf1,
+                                                               const int32_t *in_out0, int32_t *out2, uint8_t *img_odd,
+                                                               uint8_t *img_even, uint32_t len, int32_t dzeta, __m256i round_v,
+                                                               __m256i max_v, const int depth8, const int dzeta_imm) {
+    const __m256i two = _mm256_set1_epi32(2);
+    uint32_t x = 0;
+    for (; x + 16 <= len; x += 16) {
+        const __m256i lf0 = _mm256_loadu_si256((const __m256i *)(in_lf + x));
+        const __m256i hf0_0 = _mm256_loadu_si256((const __m256i *)(in_hf0 + x));
+        const __m256i hf1_0 = _mm256_loadu_si256((const __m256i *)(in_hf1 + x));
+        const __m256i out0_0 = _mm256_loadu_si256((const __m256i *)(in_out0 + x));
+        const __m256i even0 = _mm256_sub_epi32(lf0, _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32(hf0_0, hf1_0), two), 2));
+        const __m256i odd0 = _mm256_add_epi32(hf0_0, _mm256_srai_epi32(_mm256_add_epi32(out0_0, even0), 1));
+        _mm256_storeu_si256((__m256i *)(out2 + x), even0);
+        __m256i vo0 = dzeta_imm >= 0 ? _mm256_srai_epi32(_mm256_add_epi32(odd0, round_v), dzeta_imm)
+                                     : _mm256_srai_epi32(_mm256_add_epi32(odd0, round_v), dzeta);
+        __m256i ve0 = dzeta_imm >= 0 ? _mm256_srai_epi32(_mm256_add_epi32(even0, round_v), dzeta_imm)
+                                     : _mm256_srai_epi32(_mm256_add_epi32(even0, round_v), dzeta);
+
+        const __m256i lf1 = _mm256_loadu_si256((const __m256i *)(in_lf + x + 8));
+        const __m256i hf0_1 = _mm256_loadu_si256((const __m256i *)(in_hf0 + x + 8));
+        const __m256i hf1_1 = _mm256_loadu_si256((const __m256i *)(in_hf1 + x + 8));
+        const __m256i out0_1 = _mm256_loadu_si256((const __m256i *)(in_out0 + x + 8));
+        const __m256i even1 = _mm256_sub_epi32(lf1, _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32(hf0_1, hf1_1), two), 2));
+        const __m256i odd1 = _mm256_add_epi32(hf0_1, _mm256_srai_epi32(_mm256_add_epi32(out0_1, even1), 1));
+        _mm256_storeu_si256((__m256i *)(out2 + x + 8), even1);
+        __m256i vo1 = dzeta_imm >= 0 ? _mm256_srai_epi32(_mm256_add_epi32(odd1, round_v), dzeta_imm)
+                                     : _mm256_srai_epi32(_mm256_add_epi32(odd1, round_v), dzeta);
+        __m256i ve1 = dzeta_imm >= 0 ? _mm256_srai_epi32(_mm256_add_epi32(even1, round_v), dzeta_imm)
+                                     : _mm256_srai_epi32(_mm256_add_epi32(even1, round_v), dzeta);
+
+        __m256i po16, pe16;
+        if (depth8) {
+            po16 = _mm256_permute4x64_epi64(_mm256_packs_epi32(vo0, vo1), 0xD8);
+            pe16 = _mm256_permute4x64_epi64(_mm256_packs_epi32(ve0, ve1), 0xD8);
+        }
+        else {
+            vo0 = _mm256_min_epi32(vo0, max_v);
+            ve0 = _mm256_min_epi32(ve0, max_v);
+            vo1 = _mm256_min_epi32(vo1, max_v);
+            ve1 = _mm256_min_epi32(ve1, max_v);
+            po16 = _mm256_permute4x64_epi64(_mm256_packus_epi32(vo0, vo1), 0xD8);
+            pe16 = _mm256_permute4x64_epi64(_mm256_packus_epi32(ve0, ve1), 0xD8);
+        }
+        _mm_storeu_si128((__m128i *)(img_odd + x),
+                         _mm_packus_epi16(_mm256_castsi256_si128(po16), _mm256_extracti128_si256(po16, 1)));
+        _mm_storeu_si128((__m128i *)(img_even + x),
+                         _mm_packus_epi16(_mm256_castsi256_si128(pe16), _mm256_extracti128_si256(pe16, 1)));
+    }
+    return x;
+}
+
 void idwt_vertical_line_output_8bit_avx2(const int32_t *in_lf, const int32_t *in_hf0, const int32_t *in_hf1,
                                          const int32_t *in_out0, int32_t *out2, uint8_t *img_odd, uint8_t *img_even, uint32_t len,
                                          uint32_t bw, uint32_t depth) {
     const int32_t dzeta = (int32_t)(bw - depth);
     const uint32_t round = ((1u << bw) >> 1) + ((1u << dzeta) >> 1);
     const int32_t m = (1 << depth) - 1;
-    const __m256i two = _mm256_set1_epi32(2);
     const __m256i round_v = _mm256_set1_epi32((int32_t)round);
     const __m256i max_v = _mm256_set1_epi32(m);
 
-    uint32_t x = 0;
-    if (depth == 8) {
-        for (; x + 16 <= len; x += 16) {
-            const __m256i lf0 = _mm256_loadu_si256((const __m256i *)(in_lf + x));
-            const __m256i hf0_0 = _mm256_loadu_si256((const __m256i *)(in_hf0 + x));
-            const __m256i hf1_0 = _mm256_loadu_si256((const __m256i *)(in_hf1 + x));
-            const __m256i out0_0 = _mm256_loadu_si256((const __m256i *)(in_out0 + x));
-            const __m256i even0 = _mm256_sub_epi32(lf0,
-                                                   _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32(hf0_0, hf1_0), two), 2));
-            const __m256i odd0 = _mm256_add_epi32(hf0_0, _mm256_srai_epi32(_mm256_add_epi32(out0_0, even0), 1));
-            _mm256_storeu_si256((__m256i *)(out2 + x), even0);
-            const __m256i vo0 = _mm256_srai_epi32(_mm256_add_epi32(odd0, round_v), dzeta);
-            const __m256i ve0 = _mm256_srai_epi32(_mm256_add_epi32(even0, round_v), dzeta);
-
-            const __m256i lf1 = _mm256_loadu_si256((const __m256i *)(in_lf + x + 8));
-            const __m256i hf0_1 = _mm256_loadu_si256((const __m256i *)(in_hf0 + x + 8));
-            const __m256i hf1_1 = _mm256_loadu_si256((const __m256i *)(in_hf1 + x + 8));
-            const __m256i out0_1 = _mm256_loadu_si256((const __m256i *)(in_out0 + x + 8));
-            const __m256i even1 = _mm256_sub_epi32(lf1,
-                                                   _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32(hf0_1, hf1_1), two), 2));
-            const __m256i odd1 = _mm256_add_epi32(hf0_1, _mm256_srai_epi32(_mm256_add_epi32(out0_1, even1), 1));
-            _mm256_storeu_si256((__m256i *)(out2 + x + 8), even1);
-            const __m256i vo1 = _mm256_srai_epi32(_mm256_add_epi32(odd1, round_v), dzeta);
-            const __m256i ve1 = _mm256_srai_epi32(_mm256_add_epi32(even1, round_v), dzeta);
-
-            const __m256i po16 = _mm256_permute4x64_epi64(_mm256_packs_epi32(vo0, vo1), 0xD8);
-            const __m256i pe16 = _mm256_permute4x64_epi64(_mm256_packs_epi32(ve0, ve1), 0xD8);
-            _mm_storeu_si128((__m128i *)(img_odd + x),
-                             _mm_packus_epi16(_mm256_castsi256_si128(po16), _mm256_extracti128_si256(po16, 1)));
-            _mm_storeu_si128((__m128i *)(img_even + x),
-                             _mm_packus_epi16(_mm256_castsi256_si128(pe16), _mm256_extracti128_si256(pe16, 1)));
-        }
+    uint32_t x;
+    if (depth == 8 && dzeta == 12) {
+        x = idwt_vert_out_8bit_loop_avx2(in_lf, in_hf0, in_hf1, in_out0, out2, img_odd, img_even, len, 12, round_v, max_v, 1, 12);
+    }
+    else if (depth == 8) {
+        x = idwt_vert_out_8bit_loop_avx2(
+            in_lf, in_hf0, in_hf1, in_out0, out2, img_odd, img_even, len, dzeta, round_v, max_v, 1, -1);
     }
     else {
-        for (; x + 16 <= len; x += 16) {
-            const __m256i lf0 = _mm256_loadu_si256((const __m256i *)(in_lf + x));
-            const __m256i hf0_0 = _mm256_loadu_si256((const __m256i *)(in_hf0 + x));
-            const __m256i hf1_0 = _mm256_loadu_si256((const __m256i *)(in_hf1 + x));
-            const __m256i out0_0 = _mm256_loadu_si256((const __m256i *)(in_out0 + x));
-            const __m256i even0 = _mm256_sub_epi32(lf0,
-                                                   _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32(hf0_0, hf1_0), two), 2));
-            const __m256i odd0 = _mm256_add_epi32(hf0_0, _mm256_srai_epi32(_mm256_add_epi32(out0_0, even0), 1));
-            _mm256_storeu_si256((__m256i *)(out2 + x), even0);
-            const __m256i vo0 = _mm256_min_epi32(_mm256_srai_epi32(_mm256_add_epi32(odd0, round_v), dzeta), max_v);
-            const __m256i ve0 = _mm256_min_epi32(_mm256_srai_epi32(_mm256_add_epi32(even0, round_v), dzeta), max_v);
-
-            const __m256i lf1 = _mm256_loadu_si256((const __m256i *)(in_lf + x + 8));
-            const __m256i hf0_1 = _mm256_loadu_si256((const __m256i *)(in_hf0 + x + 8));
-            const __m256i hf1_1 = _mm256_loadu_si256((const __m256i *)(in_hf1 + x + 8));
-            const __m256i out0_1 = _mm256_loadu_si256((const __m256i *)(in_out0 + x + 8));
-            const __m256i even1 = _mm256_sub_epi32(lf1,
-                                                   _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32(hf0_1, hf1_1), two), 2));
-            const __m256i odd1 = _mm256_add_epi32(hf0_1, _mm256_srai_epi32(_mm256_add_epi32(out0_1, even1), 1));
-            _mm256_storeu_si256((__m256i *)(out2 + x + 8), even1);
-            const __m256i vo1 = _mm256_min_epi32(_mm256_srai_epi32(_mm256_add_epi32(odd1, round_v), dzeta), max_v);
-            const __m256i ve1 = _mm256_min_epi32(_mm256_srai_epi32(_mm256_add_epi32(even1, round_v), dzeta), max_v);
-
-            const __m256i po16 = _mm256_permute4x64_epi64(_mm256_packus_epi32(vo0, vo1), 0xD8);
-            const __m256i pe16 = _mm256_permute4x64_epi64(_mm256_packus_epi32(ve0, ve1), 0xD8);
-            _mm_storeu_si128((__m128i *)(img_odd + x),
-                             _mm_packus_epi16(_mm256_castsi256_si128(po16), _mm256_extracti128_si256(po16, 1)));
-            _mm_storeu_si128((__m128i *)(img_even + x),
-                             _mm_packus_epi16(_mm256_castsi256_si128(pe16), _mm256_extracti128_si256(pe16, 1)));
-        }
+        x = idwt_vert_out_8bit_loop_avx2(
+            in_lf, in_hf0, in_hf1, in_out0, out2, img_odd, img_even, len, dzeta, round_v, max_v, 0, -1);
     }
     for (; x < len; x++) {
         const int32_t even = in_lf[x] - ((in_hf0[x] + in_hf1[x] + 2) >> 2);
@@ -543,17 +565,14 @@ void idwt_vertical_line_output_8bit_avx2(const int32_t *in_lf, const int32_t *in
     }
 }
 
-void idwt_vertical_line_output_16bit_avx2(const int32_t *in_lf, const int32_t *in_hf0, const int32_t *in_hf1,
-                                          const int32_t *in_out0, int32_t *out2, uint16_t *img_odd, uint16_t *img_even,
-                                          uint32_t len, uint32_t bw, uint32_t depth, uint8_t msb_aligned) {
-    const int32_t dzeta = (int32_t)(bw - depth);
-    const uint32_t round = ((1u << bw) >> 1) + ((1u << dzeta) >> 1);
-    const int32_t m = (1 << depth) - 1;
-    const int32_t msb_shift = msb_aligned ? (int32_t)(16u - depth) : 0;
+/* Compile-time specialization on dzeta_imm (10 for Bw=20/10-bit, 8 for Bw=20/12-bit, -1 generic)
+ * and has_msb (skipping msb_shift when msb_aligned == 0). */
+static SVT_ALWAYS_INLINE uint32_t idwt_vert_out_16bit_loop_avx2(const int32_t *in_lf, const int32_t *in_hf0,
+                                                                const int32_t *in_hf1, const int32_t *in_out0, int32_t *out2,
+                                                                uint16_t *img_odd, uint16_t *img_even, uint32_t len,
+                                                                int32_t dzeta, __m256i round_v, __m256i max_v,
+                                                                int32_t msb_shift, const int dzeta_imm, const int has_msb) {
     const __m256i two = _mm256_set1_epi32(2);
-    const __m256i round_v = _mm256_set1_epi32((int32_t)round);
-    const __m256i max_v = _mm256_set1_epi32(m);
-
     uint32_t x = 0;
     for (; x + 16 <= len; x += 16) {
         const __m256i lf0 = _mm256_loadu_si256((const __m256i *)(in_lf + x));
@@ -563,8 +582,14 @@ void idwt_vertical_line_output_16bit_avx2(const int32_t *in_lf, const int32_t *i
         const __m256i even0 = _mm256_sub_epi32(lf0, _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32(hf0_0, hf1_0), two), 2));
         const __m256i odd0 = _mm256_add_epi32(hf0_0, _mm256_srai_epi32(_mm256_add_epi32(out0_0, even0), 1));
         _mm256_storeu_si256((__m256i *)(out2 + x), even0);
-        const __m256i vo0 = _mm256_min_epi32(_mm256_srai_epi32(_mm256_add_epi32(odd0, round_v), dzeta), max_v);
-        const __m256i ve0 = _mm256_min_epi32(_mm256_srai_epi32(_mm256_add_epi32(even0, round_v), dzeta), max_v);
+        const __m256i vo0 = _mm256_min_epi32(
+            dzeta_imm >= 0 ? _mm256_srai_epi32(_mm256_add_epi32(odd0, round_v), dzeta_imm)
+                           : _mm256_srai_epi32(_mm256_add_epi32(odd0, round_v), dzeta),
+            max_v);
+        const __m256i ve0 = _mm256_min_epi32(
+            dzeta_imm >= 0 ? _mm256_srai_epi32(_mm256_add_epi32(even0, round_v), dzeta_imm)
+                           : _mm256_srai_epi32(_mm256_add_epi32(even0, round_v), dzeta),
+            max_v);
 
         const __m256i lf1 = _mm256_loadu_si256((const __m256i *)(in_lf + x + 8));
         const __m256i hf0_1 = _mm256_loadu_si256((const __m256i *)(in_hf0 + x + 8));
@@ -573,17 +598,55 @@ void idwt_vertical_line_output_16bit_avx2(const int32_t *in_lf, const int32_t *i
         const __m256i even1 = _mm256_sub_epi32(lf1, _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32(hf0_1, hf1_1), two), 2));
         const __m256i odd1 = _mm256_add_epi32(hf0_1, _mm256_srai_epi32(_mm256_add_epi32(out0_1, even1), 1));
         _mm256_storeu_si256((__m256i *)(out2 + x + 8), even1);
-        const __m256i vo1 = _mm256_min_epi32(_mm256_srai_epi32(_mm256_add_epi32(odd1, round_v), dzeta), max_v);
-        const __m256i ve1 = _mm256_min_epi32(_mm256_srai_epi32(_mm256_add_epi32(even1, round_v), dzeta), max_v);
+        const __m256i vo1 = _mm256_min_epi32(
+            dzeta_imm >= 0 ? _mm256_srai_epi32(_mm256_add_epi32(odd1, round_v), dzeta_imm)
+                           : _mm256_srai_epi32(_mm256_add_epi32(odd1, round_v), dzeta),
+            max_v);
+        const __m256i ve1 = _mm256_min_epi32(
+            dzeta_imm >= 0 ? _mm256_srai_epi32(_mm256_add_epi32(even1, round_v), dzeta_imm)
+                           : _mm256_srai_epi32(_mm256_add_epi32(even1, round_v), dzeta),
+            max_v);
 
         __m256i po = _mm256_permute4x64_epi64(_mm256_packus_epi32(vo0, vo1), 0xD8);
         __m256i pe = _mm256_permute4x64_epi64(_mm256_packus_epi32(ve0, ve1), 0xD8);
-        if (msb_shift) {
+        if (has_msb) {
             po = _mm256_slli_epi16(po, msb_shift);
             pe = _mm256_slli_epi16(pe, msb_shift);
         }
         _mm256_storeu_si256((__m256i *)(img_odd + x), po);
         _mm256_storeu_si256((__m256i *)(img_even + x), pe);
+    }
+    return x;
+}
+
+void idwt_vertical_line_output_16bit_avx2(const int32_t *in_lf, const int32_t *in_hf0, const int32_t *in_hf1,
+                                          const int32_t *in_out0, int32_t *out2, uint16_t *img_odd, uint16_t *img_even,
+                                          uint32_t len, uint32_t bw, uint32_t depth, uint8_t msb_aligned) {
+    const int32_t dzeta = (int32_t)(bw - depth);
+    const uint32_t round = ((1u << bw) >> 1) + ((1u << dzeta) >> 1);
+    const int32_t m = (1 << depth) - 1;
+    const int32_t msb_shift = msb_aligned ? (int32_t)(16u - depth) : 0;
+    const __m256i round_v = _mm256_set1_epi32((int32_t)round);
+    const __m256i max_v = _mm256_set1_epi32(m);
+
+    uint32_t x;
+    if (!msb_shift) {
+        if (dzeta == 10) {
+            x = idwt_vert_out_16bit_loop_avx2(
+                in_lf, in_hf0, in_hf1, in_out0, out2, img_odd, img_even, len, 10, round_v, max_v, 0, 10, 0);
+        }
+        else if (dzeta == 8) {
+            x = idwt_vert_out_16bit_loop_avx2(
+                in_lf, in_hf0, in_hf1, in_out0, out2, img_odd, img_even, len, 8, round_v, max_v, 0, 8, 0);
+        }
+        else {
+            x = idwt_vert_out_16bit_loop_avx2(
+                in_lf, in_hf0, in_hf1, in_out0, out2, img_odd, img_even, len, dzeta, round_v, max_v, 0, -1, 0);
+        }
+    }
+    else {
+        x = idwt_vert_out_16bit_loop_avx2(
+            in_lf, in_hf0, in_hf1, in_out0, out2, img_odd, img_even, len, dzeta, round_v, max_v, msb_shift, -1, 1);
     }
     for (; x < len; x++) {
         const int32_t even = in_lf[x] - ((in_hf0[x] + in_hf1[x] + 2) >> 2);
@@ -591,7 +654,250 @@ void idwt_vertical_line_output_16bit_avx2(const int32_t *in_lf, const int32_t *i
         out2[x] = even;
         const int32_t vo = (odd + (int32_t)round) >> dzeta;
         const int32_t ve = (even + (int32_t)round) >> dzeta;
-        img_odd[x] = (uint16_t)((vo < 0 ? 0 : (vo > m ? m : vo)) << msb_shift);
-        img_even[x] = (uint16_t)((ve < 0 ? 0 : (ve > m ? m : ve)) << msb_shift);
+        img_odd[x] = (uint16_t)((uint32_t)(vo < 0 ? 0 : (vo > m ? m : vo)) << msb_shift);
+        img_even[x] = (uint16_t)((uint32_t)(ve < 0 ? 0 : (ve > m ? m : ve)) << msb_shift);
+    }
+}
+
+static INLINE __m128i pack_epi32_to_u8_avx2(__m256i v) {
+    const __m128i lo = _mm256_castsi256_si128(v);
+    const __m128i hi = _mm256_extracti128_si256(v, 1);
+    const __m128i p16 = _mm_packus_epi32(lo, hi);
+    return _mm_packus_epi16(p16, p16);
+}
+
+static INLINE __m128i pack_epi32_to_u16_avx2(__m256i v) {
+    const __m128i lo = _mm256_castsi256_si128(v);
+    const __m128i hi = _mm256_extracti128_si256(v, 1);
+    return _mm_packus_epi32(lo, hi);
+}
+
+/* Fused interior V2 vertical 5/3 IDWT + inverse RCT + linear 8-bit output scaling for all three
+ * components simultaneously. Writes out2[c] (even lifting rows) for the next precinct's vertical
+ * state and stores odd/even RGB output rows directly without an intermediate RCT scratch pass. */
+void idwt_vertical_line_rct_output_8bit_avx2(const int32_t* in_lf[3], const int32_t* in_hf0[3], const int32_t* in_hf1[3],
+                                             const int32_t* in_out0[3], int32_t* out2[3], uint8_t* img_odd[3],
+                                             uint8_t* img_even[3], uint32_t len, uint32_t bw, uint32_t depth) {
+    const int32_t dzeta = (int32_t)(bw - depth);
+    const uint32_t round = ((1u << bw) >> 1) + ((1u << dzeta) >> 1);
+    const int32_t m = (1 << depth) - 1;
+    const __m256i two = _mm256_set1_epi32(2);
+    const __m256i round_v = _mm256_set1_epi32((int32_t)round);
+    const __m256i zero_v = _mm256_setzero_si256();
+    const __m256i max_v = _mm256_set1_epi32(m);
+
+    const int32_t *lf0 = in_lf[0], *lf1 = in_lf[1], *lf2 = in_lf[2];
+    const int32_t *h0_0 = in_hf0[0], *h0_1 = in_hf0[1], *h0_2 = in_hf0[2];
+    const int32_t *h1_0 = in_hf1[0], *h1_1 = in_hf1[1], *h1_2 = in_hf1[2];
+    const int32_t *p0_0 = in_out0[0], *p0_1 = in_out0[1], *p0_2 = in_out0[2];
+    int32_t *o2_0 = out2[0], *o2_1 = out2[1], *o2_2 = out2[2];
+    uint8_t *io0 = img_odd[0], *io1 = img_odd[1], *io2 = img_odd[2];
+    uint8_t *ie0 = img_even[0], *ie1 = img_even[1], *ie2 = img_even[2];
+
+    uint32_t x = 0;
+    for (; x + 8 <= len; x += 8) {
+        const __m256i h0c0 = _mm256_loadu_si256((const __m256i*)(h0_0 + x));
+        const __m256i e0 = _mm256_sub_epi32(
+            _mm256_loadu_si256((const __m256i*)(lf0 + x)),
+            _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32(h0c0, _mm256_loadu_si256((const __m256i*)(h1_0 + x))), two), 2));
+        const __m256i d0 = _mm256_add_epi32(h0c0,
+                                            _mm256_srai_epi32(_mm256_add_epi32(_mm256_loadu_si256((const __m256i*)(p0_0 + x)), e0),
+                                                              1));
+        _mm256_storeu_si256((__m256i*)(o2_0 + x), e0);
+
+        const __m256i h0c1 = _mm256_loadu_si256((const __m256i*)(h0_1 + x));
+        const __m256i e1 = _mm256_sub_epi32(
+            _mm256_loadu_si256((const __m256i*)(lf1 + x)),
+            _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32(h0c1, _mm256_loadu_si256((const __m256i*)(h1_1 + x))), two), 2));
+        const __m256i d1 = _mm256_add_epi32(h0c1,
+                                            _mm256_srai_epi32(_mm256_add_epi32(_mm256_loadu_si256((const __m256i*)(p0_1 + x)), e1),
+                                                              1));
+        _mm256_storeu_si256((__m256i*)(o2_1 + x), e1);
+
+        const __m256i h0c2 = _mm256_loadu_si256((const __m256i*)(h0_2 + x));
+        const __m256i e2 = _mm256_sub_epi32(
+            _mm256_loadu_si256((const __m256i*)(lf2 + x)),
+            _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32(h0c2, _mm256_loadu_si256((const __m256i*)(h1_2 + x))), two), 2));
+        const __m256i d2 = _mm256_add_epi32(h0c2,
+                                            _mm256_srai_epi32(_mm256_add_epi32(_mm256_loadu_si256((const __m256i*)(p0_2 + x)), e2),
+                                                              1));
+        _mm256_storeu_si256((__m256i*)(o2_2 + x), e2);
+
+        const __m256i og = _mm256_sub_epi32(d0, _mm256_srai_epi32(_mm256_add_epi32(d1, d2), 2));
+        const __m256i or_ = _mm256_add_epi32(og, d2);
+        const __m256i ob = _mm256_add_epi32(og, d1);
+        _mm_storel_epi64((__m128i*)(io0 + x),
+                         pack_epi32_to_u8_avx2(_mm256_max_epi32(
+                             _mm256_min_epi32(_mm256_srai_epi32(_mm256_add_epi32(or_, round_v), dzeta), max_v), zero_v)));
+        _mm_storel_epi64((__m128i*)(io1 + x),
+                         pack_epi32_to_u8_avx2(_mm256_max_epi32(
+                             _mm256_min_epi32(_mm256_srai_epi32(_mm256_add_epi32(og, round_v), dzeta), max_v), zero_v)));
+        _mm_storel_epi64((__m128i*)(io2 + x),
+                         pack_epi32_to_u8_avx2(_mm256_max_epi32(
+                             _mm256_min_epi32(_mm256_srai_epi32(_mm256_add_epi32(ob, round_v), dzeta), max_v), zero_v)));
+
+        const __m256i eg = _mm256_sub_epi32(e0, _mm256_srai_epi32(_mm256_add_epi32(e1, e2), 2));
+        const __m256i er = _mm256_add_epi32(eg, e2);
+        const __m256i eb = _mm256_add_epi32(eg, e1);
+        _mm_storel_epi64((__m128i*)(ie0 + x),
+                         pack_epi32_to_u8_avx2(_mm256_max_epi32(
+                             _mm256_min_epi32(_mm256_srai_epi32(_mm256_add_epi32(er, round_v), dzeta), max_v), zero_v)));
+        _mm_storel_epi64((__m128i*)(ie1 + x),
+                         pack_epi32_to_u8_avx2(_mm256_max_epi32(
+                             _mm256_min_epi32(_mm256_srai_epi32(_mm256_add_epi32(eg, round_v), dzeta), max_v), zero_v)));
+        _mm_storel_epi64((__m128i*)(ie2 + x),
+                         pack_epi32_to_u8_avx2(_mm256_max_epi32(
+                             _mm256_min_epi32(_mm256_srai_epi32(_mm256_add_epi32(eb, round_v), dzeta), max_v), zero_v)));
+    }
+    for (; x < len; x++) {
+        const int32_t e0 = lf0[x] - ((h0_0[x] + h1_0[x] + 2) >> 2);
+        const int32_t d0 = h0_0[x] + ((p0_0[x] + e0) >> 1);
+        o2_0[x] = e0;
+        const int32_t e1 = lf1[x] - ((h0_1[x] + h1_1[x] + 2) >> 2);
+        const int32_t d1 = h0_1[x] + ((p0_1[x] + e1) >> 1);
+        o2_1[x] = e1;
+        const int32_t e2 = lf2[x] - ((h0_2[x] + h1_2[x] + 2) >> 2);
+        const int32_t d2 = h0_2[x] + ((p0_2[x] + e2) >> 1);
+        o2_2[x] = e2;
+
+        const int32_t og = d0 - ((d1 + d2) >> 2);
+        const int32_t or_ = og + d2;
+        const int32_t ob = og + d1;
+        int32_t vo0 = (or_ + (int32_t)round) >> dzeta;
+        int32_t vo1 = (og + (int32_t)round) >> dzeta;
+        int32_t vo2 = (ob + (int32_t)round) >> dzeta;
+        io0[x] = (uint8_t)(vo0 < 0 ? 0 : (vo0 > m ? m : vo0));
+        io1[x] = (uint8_t)(vo1 < 0 ? 0 : (vo1 > m ? m : vo1));
+        io2[x] = (uint8_t)(vo2 < 0 ? 0 : (vo2 > m ? m : vo2));
+
+        const int32_t eg = e0 - ((e1 + e2) >> 2);
+        const int32_t er = eg + e2;
+        const int32_t eb = eg + e1;
+        int32_t ve0 = (er + (int32_t)round) >> dzeta;
+        int32_t ve1 = (eg + (int32_t)round) >> dzeta;
+        int32_t ve2 = (eb + (int32_t)round) >> dzeta;
+        ie0[x] = (uint8_t)(ve0 < 0 ? 0 : (ve0 > m ? m : ve0));
+        ie1[x] = (uint8_t)(ve1 < 0 ? 0 : (ve1 > m ? m : ve1));
+        ie2[x] = (uint8_t)(ve2 < 0 ? 0 : (ve2 > m ? m : ve2));
+    }
+}
+
+/* Fused interior V2 vertical 5/3 IDWT + inverse RCT + linear 16-bit output scaling (with optional
+ * MSB alignment) for all three components simultaneously. */
+void idwt_vertical_line_rct_output_16bit_avx2(const int32_t* in_lf[3], const int32_t* in_hf0[3], const int32_t* in_hf1[3],
+                                              const int32_t* in_out0[3], int32_t* out2[3], uint16_t* img_odd[3],
+                                              uint16_t* img_even[3], uint32_t len, uint32_t bw, uint32_t depth,
+                                              uint8_t msb_aligned) {
+    const int32_t dzeta = (int32_t)(bw - depth);
+    const uint32_t round = ((1u << bw) >> 1) + ((1u << dzeta) >> 1);
+    const int32_t m = (1 << depth) - 1;
+    const int32_t msb_shift = msb_aligned ? (int32_t)(16u - depth) : 0;
+    const __m256i two = _mm256_set1_epi32(2);
+    const __m256i round_v = _mm256_set1_epi32((int32_t)round);
+    const __m256i zero_v = _mm256_setzero_si256();
+    const __m256i max_v = _mm256_set1_epi32(m);
+
+    const int32_t *lf0 = in_lf[0], *lf1 = in_lf[1], *lf2 = in_lf[2];
+    const int32_t *h0_0 = in_hf0[0], *h0_1 = in_hf0[1], *h0_2 = in_hf0[2];
+    const int32_t *h1_0 = in_hf1[0], *h1_1 = in_hf1[1], *h1_2 = in_hf1[2];
+    const int32_t *p0_0 = in_out0[0], *p0_1 = in_out0[1], *p0_2 = in_out0[2];
+    int32_t *o2_0 = out2[0], *o2_1 = out2[1], *o2_2 = out2[2];
+    uint16_t *io0 = img_odd[0], *io1 = img_odd[1], *io2 = img_odd[2];
+    uint16_t *ie0 = img_even[0], *ie1 = img_even[1], *ie2 = img_even[2];
+
+    uint32_t x = 0;
+    for (; x + 8 <= len; x += 8) {
+        const __m256i h0c0 = _mm256_loadu_si256((const __m256i*)(h0_0 + x));
+        const __m256i e0 = _mm256_sub_epi32(
+            _mm256_loadu_si256((const __m256i*)(lf0 + x)),
+            _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32(h0c0, _mm256_loadu_si256((const __m256i*)(h1_0 + x))), two), 2));
+        const __m256i d0 = _mm256_add_epi32(h0c0,
+                                            _mm256_srai_epi32(_mm256_add_epi32(_mm256_loadu_si256((const __m256i*)(p0_0 + x)), e0),
+                                                              1));
+        _mm256_storeu_si256((__m256i*)(o2_0 + x), e0);
+
+        const __m256i h0c1 = _mm256_loadu_si256((const __m256i*)(h0_1 + x));
+        const __m256i e1 = _mm256_sub_epi32(
+            _mm256_loadu_si256((const __m256i*)(lf1 + x)),
+            _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32(h0c1, _mm256_loadu_si256((const __m256i*)(h1_1 + x))), two), 2));
+        const __m256i d1 = _mm256_add_epi32(h0c1,
+                                            _mm256_srai_epi32(_mm256_add_epi32(_mm256_loadu_si256((const __m256i*)(p0_1 + x)), e1),
+                                                              1));
+        _mm256_storeu_si256((__m256i*)(o2_1 + x), e1);
+
+        const __m256i h0c2 = _mm256_loadu_si256((const __m256i*)(h0_2 + x));
+        const __m256i e2 = _mm256_sub_epi32(
+            _mm256_loadu_si256((const __m256i*)(lf2 + x)),
+            _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32(h0c2, _mm256_loadu_si256((const __m256i*)(h1_2 + x))), two), 2));
+        const __m256i d2 = _mm256_add_epi32(h0c2,
+                                            _mm256_srai_epi32(_mm256_add_epi32(_mm256_loadu_si256((const __m256i*)(p0_2 + x)), e2),
+                                                              1));
+        _mm256_storeu_si256((__m256i*)(o2_2 + x), e2);
+
+        const __m256i og = _mm256_sub_epi32(d0, _mm256_srai_epi32(_mm256_add_epi32(d1, d2), 2));
+        const __m256i or_ = _mm256_add_epi32(og, d2);
+        const __m256i ob = _mm256_add_epi32(og, d1);
+        __m128i po0 = pack_epi32_to_u16_avx2(
+            _mm256_max_epi32(_mm256_min_epi32(_mm256_srai_epi32(_mm256_add_epi32(or_, round_v), dzeta), max_v), zero_v));
+        __m128i po1 = pack_epi32_to_u16_avx2(
+            _mm256_max_epi32(_mm256_min_epi32(_mm256_srai_epi32(_mm256_add_epi32(og, round_v), dzeta), max_v), zero_v));
+        __m128i po2 = pack_epi32_to_u16_avx2(
+            _mm256_max_epi32(_mm256_min_epi32(_mm256_srai_epi32(_mm256_add_epi32(ob, round_v), dzeta), max_v), zero_v));
+
+        const __m256i eg = _mm256_sub_epi32(e0, _mm256_srai_epi32(_mm256_add_epi32(e1, e2), 2));
+        const __m256i er = _mm256_add_epi32(eg, e2);
+        const __m256i eb = _mm256_add_epi32(eg, e1);
+        __m128i pe0 = pack_epi32_to_u16_avx2(
+            _mm256_max_epi32(_mm256_min_epi32(_mm256_srai_epi32(_mm256_add_epi32(er, round_v), dzeta), max_v), zero_v));
+        __m128i pe1 = pack_epi32_to_u16_avx2(
+            _mm256_max_epi32(_mm256_min_epi32(_mm256_srai_epi32(_mm256_add_epi32(eg, round_v), dzeta), max_v), zero_v));
+        __m128i pe2 = pack_epi32_to_u16_avx2(
+            _mm256_max_epi32(_mm256_min_epi32(_mm256_srai_epi32(_mm256_add_epi32(eb, round_v), dzeta), max_v), zero_v));
+
+        if (msb_shift) {
+            po0 = _mm_slli_epi16(po0, msb_shift);
+            po1 = _mm_slli_epi16(po1, msb_shift);
+            po2 = _mm_slli_epi16(po2, msb_shift);
+            pe0 = _mm_slli_epi16(pe0, msb_shift);
+            pe1 = _mm_slli_epi16(pe1, msb_shift);
+            pe2 = _mm_slli_epi16(pe2, msb_shift);
+        }
+        _mm_storeu_si128((__m128i*)(io0 + x), po0);
+        _mm_storeu_si128((__m128i*)(io1 + x), po1);
+        _mm_storeu_si128((__m128i*)(io2 + x), po2);
+        _mm_storeu_si128((__m128i*)(ie0 + x), pe0);
+        _mm_storeu_si128((__m128i*)(ie1 + x), pe1);
+        _mm_storeu_si128((__m128i*)(ie2 + x), pe2);
+    }
+    for (; x < len; x++) {
+        const int32_t e0 = lf0[x] - ((h0_0[x] + h1_0[x] + 2) >> 2);
+        const int32_t d0 = h0_0[x] + ((p0_0[x] + e0) >> 1);
+        o2_0[x] = e0;
+        const int32_t e1 = lf1[x] - ((h0_1[x] + h1_1[x] + 2) >> 2);
+        const int32_t d1 = h0_1[x] + ((p0_1[x] + e1) >> 1);
+        o2_1[x] = e1;
+        const int32_t e2 = lf2[x] - ((h0_2[x] + h1_2[x] + 2) >> 2);
+        const int32_t d2 = h0_2[x] + ((p0_2[x] + e2) >> 1);
+        o2_2[x] = e2;
+
+        const int32_t og = d0 - ((d1 + d2) >> 2);
+        const int32_t or_ = og + d2;
+        const int32_t ob = og + d1;
+        int32_t vo0 = (or_ + (int32_t)round) >> dzeta;
+        int32_t vo1 = (og + (int32_t)round) >> dzeta;
+        int32_t vo2 = (ob + (int32_t)round) >> dzeta;
+        io0[x] = (uint16_t)((uint32_t)(vo0 < 0 ? 0 : (vo0 > m ? m : vo0)) << msb_shift);
+        io1[x] = (uint16_t)((uint32_t)(vo1 < 0 ? 0 : (vo1 > m ? m : vo1)) << msb_shift);
+        io2[x] = (uint16_t)((uint32_t)(vo2 < 0 ? 0 : (vo2 > m ? m : vo2)) << msb_shift);
+
+        const int32_t eg = e0 - ((e1 + e2) >> 2);
+        const int32_t er = eg + e2;
+        const int32_t eb = eg + e1;
+        int32_t ve0 = (er + (int32_t)round) >> dzeta;
+        int32_t ve1 = (eg + (int32_t)round) >> dzeta;
+        int32_t ve2 = (eb + (int32_t)round) >> dzeta;
+        ie0[x] = (uint16_t)((uint32_t)(ve0 < 0 ? 0 : (ve0 > m ? m : ve0)) << msb_shift);
+        ie1[x] = (uint16_t)((uint32_t)(ve1 < 0 ? 0 : (ve1 > m ? m : ve1)) << msb_shift);
+        ie2[x] = (uint16_t)((uint32_t)(ve2 < 0 ? 0 : (ve2 > m ? m : ve2)) << msb_shift);
     }
 }

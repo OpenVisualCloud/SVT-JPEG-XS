@@ -24,6 +24,18 @@ void transform_vertical_loop_lf_hf_line_x_prev_avx2(uint32_t width, int32_t* out
                                                     const int32_t* line_p2);
 void transform_vertical_loop_lf_hf_hf_line_x_avx2(uint32_t width, int32_t* out_lf, int32_t* out_hf, const int32_t* in_hf_prev,
                                                   const int32_t* line_0, const int32_t* line_1, const int32_t* line_2);
+void transform_vertical_loop_lf_hf_hf_line_x_input_8bit_avx2(uint32_t width, int32_t* out_lf, int32_t* out_hf,
+                                                             const int32_t* in_hf_prev, const uint8_t* line_0,
+                                                             const uint8_t* line_1, const uint8_t* line_2, uint8_t shift,
+                                                             int32_t offset);
+void transform_vertical_loop_lf_hf_hf_line_x_input_16bit_avx2(uint32_t width, int32_t* out_lf, int32_t* out_hf,
+                                                              const int32_t* in_hf_prev, const uint16_t* line_0,
+                                                              const uint16_t* line_1, const uint16_t* line_2, uint8_t shift,
+                                                              int32_t offset, uint8_t bit_depth);
+void transform_vertical_loop_lf_hf_hf_line_x_input_16bit_msb_avx2(uint32_t width, int32_t* out_lf, int32_t* out_hf,
+                                                                  const int32_t* in_hf_prev, const uint16_t* line_0,
+                                                                  const uint16_t* line_1, const uint16_t* line_2, uint8_t shift,
+                                                                  int32_t offset);
 void transform_vertical_loop_lf_hf_hf_line_last_even_avx2(uint32_t width, int32_t* out_lf, int32_t* out_hf,
                                                           const int32_t* in_hf_prev, const int32_t* line_0,
                                                           const int32_t* line_1);

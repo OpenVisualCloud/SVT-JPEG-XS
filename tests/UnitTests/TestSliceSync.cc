@@ -228,12 +228,14 @@ TEST_P(SliceSyncLastSlice, MultithreadedDecodeBitExact) {
  *   - No short last slice: all slices full. */
 static std::vector<SliceSyncCase> slice_sync_cases() {
     const SliceSyncCase layouts[] = {
-        {68, 2, 16, 0, 0}, //17 precinct lines, 4 per slice: last slice has 1.
-        {66, 2, 16, 0, 0}, //17 precinct lines, the last one partial: last slice has 1.
-        {18, 1, 8, 0, 0},  //9 precinct lines, 4 per slice: last slice has 1.
-        {68, 1, 8, 0, 0},  //34 precinct lines, 4 per slice: last slice has 2.
-        {72, 2, 16, 0, 0}, //18 precinct lines, 4 per slice: last slice has 2.
-        {64, 2, 16, 0, 0}, //16 precinct lines, 4 per slice: all slices full.
+        {68, 2, 16, 0, 0},  //17 precinct lines, 4 per slice: last slice has 1.
+        {66, 2, 16, 0, 0},  //17 precinct lines, the last one partial: last slice has 1.
+        {18, 1, 8, 0, 0},   //9 precinct lines, 4 per slice: last slice has 1.
+        {68, 1, 8, 0, 0},   //34 precinct lines, 4 per slice: last slice has 2.
+        {72, 2, 16, 0, 0},  //18 precinct lines, 4 per slice: last slice has 2.
+        {64, 2, 16, 0, 0},  //16 precinct lines, 4 per slice: all slices full.
+        {148, 2, 16, 0, 0}, //37 precinct lines, 10 slices (>=8 triggers 4-slice batching): last slice has 1.
+        {192, 2, 16, 0, 0}, //48 precinct lines, 12 full slices (3 batches of 4).
     };
     std::vector<SliceSyncCase> cases;
     for (const SliceSyncCase& layout : layouts) {
@@ -250,3 +252,107 @@ static std::vector<SliceSyncCase> slice_sync_cases() {
 }
 
 INSTANTIATE_TEST_SUITE_P(LastSliceLayouts, SliceSyncLastSlice, ::testing::ValuesIn(slice_sync_cases()));
+
+TEST(SliceSyncBatch, MidBatchCorruptSliceReturnsErrorWithoutHang) {
+    const uint32_t width = 64;
+    const uint32_t height = 192; //12 slices of 16 lines (3 batches of 4 slices).
+    const uint32_t threads_num = 8;
+    const auto timeout = std::chrono::seconds(20);
+
+    svt_jpeg_xs_encoder_api_t enc;
+    ASSERT_EQ(svt_jpeg_xs_encoder_load_default_parameters(SVT_JPEGXS_API_VER_MAJOR, SVT_JPEGXS_API_VER_MINOR, &enc),
+              SvtJxsErrorNone);
+    enc.verbose = VERBOSE_NONE;
+    enc.source_width = width;
+    enc.source_height = height;
+    enc.input_bit_depth = 10;
+    enc.colour_format = COLOUR_FORMAT_PLANAR_YUV422;
+    enc.bpp_numerator = 3;
+    enc.ndecomp_v = 2;
+    enc.slice_height = 16;
+    enc.threads_num = threads_num;
+    ASSERT_EQ(svt_jpeg_xs_encoder_init(SVT_JPEGXS_API_VER_MAJOR, SVT_JPEGXS_API_VER_MINOR, &enc), SvtJxsErrorNone);
+
+    svt_jpeg_xs_image_config_t image_config;
+    uint32_t bytes_per_frame = 0;
+    ASSERT_EQ(svt_jpeg_xs_encoder_get_image_config(
+                  SVT_JPEGXS_API_VER_MAJOR, SVT_JPEGXS_API_VER_MINOR, &enc, &image_config, &bytes_per_frame),
+              SvtJxsErrorNone);
+
+    svt_jpeg_xs_image_buffer_t* in_buf = svt_jpeg_xs_image_buffer_alloc(&image_config);
+    ASSERT_NE(in_buf, nullptr);
+    for (int32_t c = 0; c < image_config.components_num; ++c) {
+        fill_noisy((uint8_t*)in_buf->data_yuv[c],
+                   image_config.components[c].width,
+                   image_config.components[c].height,
+                   in_buf->stride[c],
+                   10,
+                   (uint32_t)(c + 11));
+    }
+
+    std::vector<uint8_t> bitstream(bytes_per_frame * 2 + 4096, 0);
+    svt_jpeg_xs_frame_t enc_input;
+    memset(&enc_input, 0, sizeof(enc_input));
+    enc_input.bitstream.buffer = bitstream.data();
+    enc_input.bitstream.allocation_size = (uint32_t)bitstream.size();
+    enc_input.image = *in_buf;
+    ASSERT_EQ(svt_jpeg_xs_encoder_send_picture(&enc, &enc_input, 1), SvtJxsErrorNone);
+    svt_jpeg_xs_frame_t enc_output;
+    memset(&enc_output, 0, sizeof(enc_output));
+    ASSERT_EQ(svt_jpeg_xs_encoder_get_packet(&enc, &enc_output, 1), SvtJxsErrorNone);
+    bitstream.resize(enc_output.bitstream.used_size);
+    svt_jpeg_xs_encoder_close(&enc);
+    svt_jpeg_xs_image_buffer_free(in_buf);
+
+    /* Corrupt SLH marker of slice 5 (middle of 2nd 4-slice batch [4..7]): search for 0xFF 0x20 0x00 0x04 0x00 0x05. */
+    std::vector<uint8_t> corrupt = bitstream;
+    bool corrupted = false;
+    for (size_t i = 0; i + 6 <= corrupt.size(); ++i) {
+        if (corrupt[i] == 0xFF && corrupt[i + 1] == 0x20 && corrupt[i + 2] == 0x00 && corrupt[i + 3] == 0x04 &&
+            corrupt[i + 4] == 0x00 && corrupt[i + 5] == 0x05) {
+            /* Corrupt slice payload byte inside slice 5 after its header/precinct header. */
+            if (i + 16 < corrupt.size()) {
+                corrupt[i + 4] = 0xFF; /* invalid slice index in SLH */
+                corrupted = true;
+            }
+            break;
+        }
+    }
+    ASSERT_TRUE(corrupted);
+
+    svt_jpeg_xs_decoder_api_t dec;
+    memset(&dec, 0, sizeof(dec));
+    dec.verbose = VERBOSE_NONE;
+    dec.threads_num = threads_num;
+    svt_jpeg_xs_image_config_t dec_cfg;
+    ASSERT_EQ(svt_jpeg_xs_decoder_init(
+                  SVT_JPEGXS_API_VER_MAJOR, SVT_JPEGXS_API_VER_MINOR, &dec, bitstream.data(), bitstream.size(), &dec_cfg),
+              SvtJxsErrorNone);
+    svt_jpeg_xs_image_buffer_t* out_img = svt_jpeg_xs_image_buffer_alloc(&dec_cfg);
+    ASSERT_NE(out_img, nullptr);
+
+    svt_jpeg_xs_frame_t dec_input;
+    memset(&dec_input, 0, sizeof(dec_input));
+    dec_input.bitstream.buffer = corrupt.data();
+    dec_input.bitstream.allocation_size = (uint32_t)corrupt.size();
+    dec_input.bitstream.used_size = (uint32_t)corrupt.size();
+    dec_input.image = *out_img;
+    ASSERT_EQ(svt_jpeg_xs_decoder_send_frame(&dec, &dec_input, 1), SvtJxsErrorNone);
+
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    svt_jpeg_xs_frame_t dec_output;
+    SvtJxsErrorType_t ret;
+    for (;;) {
+        memset(&dec_output, 0, sizeof(dec_output));
+        ret = svt_jpeg_xs_decoder_get_frame(&dec, &dec_output, 0);
+        if (ret != SvtJxsErrorNoErrorEmptyQueue || std::chrono::steady_clock::now() > deadline) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_NE(ret, SvtJxsErrorNoErrorEmptyQueue) << "decoder hung on mid-batch corrupt slice";
+    EXPECT_NE(ret, SvtJxsErrorNone);
+
+    svt_jpeg_xs_decoder_close(&dec);
+    svt_jpeg_xs_image_buffer_free(out_img);
+}

@@ -19,7 +19,8 @@ check_both_flags_add(
     -mavx512bw
     -mavx512dq
     -mavx512vl
-    -mbmi2)
+    -mbmi2
+    -mpopcnt)
 
 if(MSVC)
     check_both_flags_add(/arch:AVX512)

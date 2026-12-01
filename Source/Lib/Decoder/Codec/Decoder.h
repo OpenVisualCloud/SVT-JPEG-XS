@@ -39,6 +39,12 @@ typedef struct svt_jpeg_xs_decoder_thread_context {
     int32_t* precinct_components_tmp_buffer[MAX_COMPONENTS_NUM];
     int32_t* precinct_idwt_tmp_buffer[MAX_COMPONENTS_NUM];
     int32_t* rct_tmp_buffer; /* 3 lines, used only when joint_output_lines */
+    /* Tracks the live IDWT ring-buffer state held in precinct_{components,idwt}_tmp_buffer
+     * so a thread decoding consecutive slices of the same frame can continue directly
+     * across the slice boundary without recalculating the prior two precincts. */
+    const struct svt_jpeg_xs_decoder_instance* idwt_state_ctx;
+    uint64_t idwt_state_gen;
+    uint32_t idwt_state_next_precinct;
 } svt_jpeg_xs_decoder_thread_context;
 
 /*TODO Decoder instance Per frame, rename to decoder per frame.*/
@@ -104,6 +110,7 @@ band_coeff_size_get() (Decoder.c), not of width * height_lines_num.
     uint32_t sync_output_frame_idx;
     uint32_t sync_num_slices_to_receive;
     uint64_t frame_num;
+    uint64_t idwt_state_gen;
     svt_jpeg_xs_frame_t dec_input;
 
     /* Slice threads compute the IDWT across slice boundaries themselves (see

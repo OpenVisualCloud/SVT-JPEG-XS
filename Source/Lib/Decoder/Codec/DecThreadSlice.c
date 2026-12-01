@@ -80,43 +80,51 @@ void* thread_universal_stage_kernel(void* input_ptr) {
                       (int)dec_ctx->frame_num);
         }
 
+        const uint32_t slice_count = input_buffer_ptr->slice_count ? input_buffer_ptr->slice_count : 1u;
+        assert(slice_count <= DEC_SLICE_BATCH_MAX);
+        uint32_t out_slice_id = input_buffer_ptr->slice_id;
         SvtJxsErrorType_t ret_decode = SvtJxsErrorNone;
         /*Check that other slice or header did not have error while decoding.*/
         if (input_buffer_ptr->frame_error == 0) {
-            uint32_t out_slice_size = 0;
-            ret_decode = svt_jpeg_xs_decode_slice(dec_ctx,
-                                                  dec_thread_context,
-                                                  input_buffer_ptr->bitstream_buf,
-                                                  input_buffer_ptr->bitstream_buf_size,
-                                                  input_buffer_ptr->slice_id,
-                                                  &out_slice_size,
-                                                  &input_buffer_ptr->image_buffer,
-                                                  dec_api_prv->verbose);
-            if (ret_decode < 0) {
-                input_buffer_ptr->frame_error = ret_decode;
-            }
+            const uint8_t* slice_buf = input_buffer_ptr->bitstream_buf;
+            for (uint32_t b = 0; b < slice_count; b++) {
+                const uint32_t cur_slice_id = input_buffer_ptr->slice_id + b;
+                const size_t cur_slice_size = input_buffer_ptr->slice_sizes[b];
+                uint32_t out_slice_size = 0;
+                ret_decode = svt_jpeg_xs_decode_slice(dec_ctx,
+                                                      dec_thread_context,
+                                                      slice_buf,
+                                                      cur_slice_size,
+                                                      cur_slice_id,
+                                                      &out_slice_size,
+                                                      &input_buffer_ptr->image_buffer,
+                                                      dec_api_prv->verbose);
+                if (ret_decode < 0) {
+                    input_buffer_ptr->frame_error = ret_decode;
+                    out_slice_id = cur_slice_id;
+                    if (dec_api_prv->verbose >= VERBOSE_ERRORS) {
+                        SVT_ERROR("[%s:Process ID: %i] frame %i slice %u decode failed, slice size %u\n",
+                                  __FUNCTION__,
+                                  universal_ctx->process_idx,
+                                  (int)dec_ctx->frame_num,
+                                  cur_slice_id,
+                                  (uint32_t)cur_slice_size);
+                    }
+                    break;
+                }
 
-            //bitstream_buf_size is the size of this slice, decoding it must use all of it
-            if (dec_api_prv->verbose >= VERBOSE_WARNINGS && ret_decode == SvtJxsErrorNone &&
-                out_slice_size != input_buffer_ptr->bitstream_buf_size) {
-                SVT_WARN("[%s:Process ID: %i] WARNING frame %i slice %u !!! Unexpected size of slice, expected: %u get: %u\n",
-                         __FUNCTION__,
-                         universal_ctx->process_idx,
-                         (int)dec_ctx->frame_num,
-                         input_buffer_ptr->slice_id,
-                         (uint32_t)input_buffer_ptr->bitstream_buf_size,
-                         out_slice_size);
-            }
-        }
-
-        if (ret_decode < 0) {
-            if (dec_api_prv->verbose >= VERBOSE_ERRORS) {
-                SVT_ERROR("[%s:Process ID: %i] frame %i slice %u decode failed, slice size %u\n",
-                          __FUNCTION__,
-                          universal_ctx->process_idx,
-                          (int)dec_ctx->frame_num,
-                          input_buffer_ptr->slice_id,
-                          (uint32_t)input_buffer_ptr->bitstream_buf_size);
+                //cur_slice_size is the size of this slice, decoding it must use all of it
+                if (dec_api_prv->verbose >= VERBOSE_WARNINGS && ret_decode == SvtJxsErrorNone &&
+                    out_slice_size != cur_slice_size) {
+                    SVT_WARN("[%s:Process ID: %i] WARNING frame %i slice %u !!! Unexpected size of slice, expected: %u get: %u\n",
+                             __FUNCTION__,
+                             universal_ctx->process_idx,
+                             (int)dec_ctx->frame_num,
+                             cur_slice_id,
+                             (uint32_t)cur_slice_size,
+                             out_slice_size);
+                }
+                slice_buf += cur_slice_size;
             }
         }
 
@@ -128,7 +136,8 @@ void* thread_universal_stage_kernel(void* input_ptr) {
 
         TaskFinalSync* buffer_output = (TaskFinalSync*)universal_wrapper_ptr->object_ptr;
         buffer_output->wrapper_ptr_decoder_ctx = input_buffer_ptr->wrapper_ptr_decoder_ctx;
-        buffer_output->slice_id = input_buffer_ptr->slice_id;
+        buffer_output->slice_id = out_slice_id;
+        buffer_output->slice_count = slice_count;
         buffer_output->frame_error = input_buffer_ptr->frame_error;
 
         if (dec_api_prv->verbose >= VERBOSE_INFO_MULTITHREADING) {

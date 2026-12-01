@@ -13,6 +13,7 @@
 typedef struct {
     ObjectWrapper_t* wrapper_ptr_decoder_ctx;
     uint32_t slice_id;
+    uint32_t slice_count;
     int32_t frame_error;
 } TaskFinalSync;
 

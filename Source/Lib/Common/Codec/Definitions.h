@@ -28,6 +28,16 @@ extern "C" {
 #define INLINE
 #endif
 
+// Forces inlining of compile-time-specialized SIMD helpers so constant parameters
+// (shift modes, dequantization flags, etc.) are always folded even at -O2.
+#if defined(_MSC_VER)
+#define SVT_ALWAYS_INLINE __forceinline
+#elif defined(__GNUC__) || defined(__clang__)
+#define SVT_ALWAYS_INLINE __attribute__((always_inline)) inline
+#else
+#define SVT_ALWAYS_INLINE INLINE
+#endif
+
 #ifdef _WIN32
 #define FOPEN(f, s, m) fopen_s(&f, s, m)
 #else
@@ -106,6 +116,14 @@ extern "C" {
 #define TARGET_GFNI_BMI2 __attribute__((target("gfni,bmi2")))
 #else
 #define TARGET_GFNI_BMI2
+#endif
+
+// GFNI plus BMI2 and POPCNT, for decoder unpack kernels that combine GFNI bit-transpose with
+// BMI2 PEXT fallbacks and POPCNT active-group counting behind a host check.
+#if defined(__GNUC__) || defined(__clang__)
+#define TARGET_GFNI_BMI2_POPCNT __attribute__((target("gfni,bmi2,popcnt")))
+#else
+#define TARGET_GFNI_BMI2_POPCNT
 #endif
 
 /* This is a 32 bit pointer and is aligned on a 32 bit word boundary.

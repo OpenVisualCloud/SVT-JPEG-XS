@@ -529,6 +529,7 @@ SvtJxsErrorType_t svt_jpeg_xs_decode_header(svt_jpeg_xs_decoder_instance_t* ctx,
     //TODO: For multithreading separate PI and Gain Tables!!
     //copy_weights_table(pi, &ctx->picture_header_dynamic);
 
+    ctx->idwt_state_gen++;
     *out_header_size = bitstream_reader_get_used_bytes(&bitstream);
 
     return SvtJxsErrorNone;
@@ -751,95 +752,134 @@ static void transform_precinct_all(const pi_t* pi, svt_jpeg_xs_decoder_instance_
                                    svt_jpeg_xs_image_buffer_t* out, uint8_t shift) {
     uint32_t c = 0;
     if (ctx->dec_common->joint_output_lines) {
-        transform_lines_t out_lines[3];
-        for (c = 0; c < 3; c++) {
-            transform_precinct_idwt(pi,
-                                    ctx,
-                                    c,
-                                    precinct_line_idx,
-                                    precinct_components_tmp_buffer[c],
-                                    precinct_idwt_tmp_buffer[c],
-                                    &out_lines[c],
-                                    shift);
-            //Same geometry (checked in svt_jpeg_xs_dec_init_common()) gives the same finished lines for all three
-            assert(out_lines[c].line_start == out_lines[0].line_start && out_lines[c].line_stop == out_lines[0].line_stop &&
-                   out_lines[c].offset == out_lines[0].offset);
-        }
-
-        const uint32_t width = pi->width;
-        int32_t component_line_idx = precinct_line_idx * pi->components[0].precinct_height + out_lines[0].offset;
-        if (ctx->dec_common->output_v210) {
-            if (ctx->picture_header_dynamic.hdr_Tnlt == 0 &&
-                linear_output_scaling_v210_line != linear_output_scaling_v210_line_c) {
-                const uint32_t bw = ctx->picture_header_dynamic.hdr_Bw;
-                const uint32_t line_w = pi->components[0].width;
-                const size_t row_bytes = (size_t)out->stride[0] * sizeof(uint32_t);
-                for (uint32_t line = out_lines[0].line_start; line <= out_lines[0].line_stop; line++) {
-                    uint8_t* row = (uint8_t*)out->data_yuv[0] + (size_t)component_line_idx * row_bytes;
-                    linear_output_scaling_v210_line(out_lines[0].buffer_out[line],
-                                                    out_lines[1].buffer_out[line],
-                                                    out_lines[2].buffer_out[line],
-                                                    bw,
-                                                    row,
-                                                    line_w);
-                    component_line_idx++;
+        /* Fused interior V2 vertical IDWT + inverse RCT + linear output scaling.
+         * joint_output_lines guarantees identical width/decom/bit-depth geometry across components 0..2
+         * (validated in svt_jpeg_xs_dec_init_common()). Avoids writing/re-reading odd/even RCT scratch lines. */
+        const int has_fused_rct = (ctx->dec_common->picture_header_const.hdr_bit_depth[0] == 8)
+            ? (idwt_vertical_line_rct_output_8bit != NULL)
+            : (idwt_vertical_line_rct_output_16bit != NULL);
+        if (!ctx->dec_common->output_v210 && ctx->picture_header_dynamic.hdr_Tnlt == 0 && pi->components[0].decom_v == 2 &&
+            precinct_line_idx > 0 && precinct_line_idx < pi->precincts_line_num - 1 && has_fused_rct) {
+            const uint32_t width = pi->components[0].width;
+            int16_t* buff_in[3][MAX_BANDS_PER_COMPONENT_NUM];
+            int16_t* buff_in_prev[3][MAX_BANDS_PER_COMPONENT_NUM];
+            int32_t* buffer_out[3][8];
+            for (c = 0; c < 3; c++) {
+                for (uint32_t k = 0; k < 8; k++) {
+                    buffer_out[c][k] = precinct_components_tmp_buffer[c] + ((4 * precinct_line_idx + k) % 8) * width;
                 }
+                decoder_get_precinct_bands_pointers(pi, ctx, buff_in[c], c, precinct_line_idx);
+                decoder_get_precinct_bands_pointers(pi, ctx, buff_in_prev[c], c, precinct_line_idx - 1);
             }
-            else {
-                for (uint32_t line = out_lines[0].line_start; line <= out_lines[0].line_stop; line++) {
-                    int32_t* lines[3] = {
-                        out_lines[0].buffer_out[line], out_lines[1].buffer_out[line], out_lines[2].buffer_out[line]};
-                    output_line_v210(ctx, lines, component_line_idx, pi->components[0].width, out, (uint16_t*)rct_tmp_buffer);
-                    component_line_idx++;
-                }
-            }
-            return; //V210 streams have no 4th component
-        }
-        if (ctx->picture_header_dynamic.hdr_Tnlt == 0) {
-            const uint32_t bw = ctx->picture_header_dynamic.hdr_Bw;
-            const uint8_t bit_depth = ctx->dec_common->picture_header_const.hdr_bit_depth[0];
-            if (bit_depth == 8) {
-                for (uint32_t line = out_lines[0].line_start; line <= out_lines[0].line_stop; line++) {
-                    inverse_rct_output_8bit_line(out_lines[0].buffer_out[line],
-                                                 out_lines[1].buffer_out[line],
-                                                 out_lines[2].buffer_out[line],
-                                                 bw,
-                                                 bit_depth,
-                                                 ((uint8_t*)out->data_yuv[0]) + (size_t)component_line_idx * out->stride[0],
-                                                 ((uint8_t*)out->data_yuv[1]) + (size_t)component_line_idx * out->stride[1],
-                                                 ((uint8_t*)out->data_yuv[2]) + (size_t)component_line_idx * out->stride[2],
-                                                 width);
-                    component_line_idx++;
-                }
-            }
-            else {
-                const uint8_t msb_aligned = ctx->dec_common->output_bit_depth_msb_aligned;
-                for (uint32_t line = out_lines[0].line_start; line <= out_lines[0].line_stop; line++) {
-                    inverse_rct_output_16bit_line(out_lines[0].buffer_out[line],
-                                                  out_lines[1].buffer_out[line],
-                                                  out_lines[2].buffer_out[line],
-                                                  bw,
-                                                  bit_depth,
-                                                  ((uint16_t*)out->data_yuv[0]) + (size_t)component_line_idx * out->stride[0],
-                                                  ((uint16_t*)out->data_yuv[1]) + (size_t)component_line_idx * out->stride[1],
-                                                  ((uint16_t*)out->data_yuv[2]) + (size_t)component_line_idx * out->stride[2],
-                                                  width,
-                                                  msb_aligned);
-                    component_line_idx++;
-                }
-            }
+            const idwt_rct_output_cfg_t out_cfg = {
+                .out_buf = {out->data_yuv[0], out->data_yuv[1], out->data_yuv[2]},
+                .stride = {out->stride[0], out->stride[1], out->stride[2]},
+                .first_line = precinct_line_idx * pi->components[0].precinct_height - 3,
+                .bw = ctx->picture_header_dynamic.hdr_Bw,
+                .bit_depth = ctx->dec_common->picture_header_const.hdr_bit_depth[0],
+                .msb_aligned = ctx->dec_common->output_bit_depth_msb_aligned,
+            };
+            new_transform_component_line_rct_output_V2(&pi->components[0],
+                                                       buff_in,
+                                                       buff_in_prev,
+                                                       buffer_out,
+                                                       precinct_line_idx,
+                                                       precinct_idwt_tmp_buffer,
+                                                       pi->precincts_line_num,
+                                                       shift,
+                                                       &out_cfg);
         }
         else {
-            int32_t* rct_comps[MAX_COMPONENTS_NUM] = {rct_tmp_buffer, rct_tmp_buffer + width, rct_tmp_buffer + 2 * width};
-            for (uint32_t line = out_lines[0].line_start; line <= out_lines[0].line_stop; line++) {
-                for (c = 0; c < 3; c++) {
-                    memcpy(rct_comps[c], out_lines[c].buffer_out[line], width * sizeof(int32_t));
+            transform_lines_t out_lines[3];
+            for (c = 0; c < 3; c++) {
+                transform_precinct_idwt(pi,
+                                        ctx,
+                                        c,
+                                        precinct_line_idx,
+                                        precinct_components_tmp_buffer[c],
+                                        precinct_idwt_tmp_buffer[c],
+                                        &out_lines[c],
+                                        shift);
+                //Same geometry (checked in svt_jpeg_xs_dec_init_common()) gives the same finished lines for all three
+                assert(out_lines[c].line_start == out_lines[0].line_start &&
+                       out_lines[c].line_stop == out_lines[0].line_stop && out_lines[c].offset == out_lines[0].offset);
+            }
+
+            const uint32_t width = pi->width;
+            int32_t component_line_idx = precinct_line_idx * pi->components[0].precinct_height + out_lines[0].offset;
+            if (ctx->dec_common->output_v210) {
+                if (ctx->picture_header_dynamic.hdr_Tnlt == 0 &&
+                    linear_output_scaling_v210_line != linear_output_scaling_v210_line_c) {
+                    const uint32_t bw = ctx->picture_header_dynamic.hdr_Bw;
+                    const uint32_t line_w = pi->components[0].width;
+                    const size_t row_bytes = (size_t)out->stride[0] * sizeof(uint32_t);
+                    for (uint32_t line = out_lines[0].line_start; line <= out_lines[0].line_stop; line++) {
+                        uint8_t* row = (uint8_t*)out->data_yuv[0] + (size_t)component_line_idx * row_bytes;
+                        linear_output_scaling_v210_line(out_lines[0].buffer_out[line],
+                                                        out_lines[1].buffer_out[line],
+                                                        out_lines[2].buffer_out[line],
+                                                        bw,
+                                                        row,
+                                                        line_w);
+                        component_line_idx++;
+                    }
                 }
-                inverse_rct(rct_comps, width, 1);
-                for (c = 0; c < 3; c++) {
-                    output_line(ctx, c, rct_comps[c], component_line_idx, width, out);
+                else {
+                    for (uint32_t line = out_lines[0].line_start; line <= out_lines[0].line_stop; line++) {
+                        int32_t* lines[3] = {
+                            out_lines[0].buffer_out[line], out_lines[1].buffer_out[line], out_lines[2].buffer_out[line]};
+                        output_line_v210(ctx, lines, component_line_idx, pi->components[0].width, out, (uint16_t*)rct_tmp_buffer);
+                        component_line_idx++;
+                    }
                 }
-                component_line_idx++;
+                return; //V210 streams have no 4th component
+            }
+            if (ctx->picture_header_dynamic.hdr_Tnlt == 0) {
+                const uint32_t bw = ctx->picture_header_dynamic.hdr_Bw;
+                const uint8_t bit_depth = ctx->dec_common->picture_header_const.hdr_bit_depth[0];
+                if (bit_depth == 8) {
+                    for (uint32_t line = out_lines[0].line_start; line <= out_lines[0].line_stop; line++) {
+                        inverse_rct_output_8bit_line(out_lines[0].buffer_out[line],
+                                                     out_lines[1].buffer_out[line],
+                                                     out_lines[2].buffer_out[line],
+                                                     bw,
+                                                     bit_depth,
+                                                     ((uint8_t*)out->data_yuv[0]) + (size_t)component_line_idx * out->stride[0],
+                                                     ((uint8_t*)out->data_yuv[1]) + (size_t)component_line_idx * out->stride[1],
+                                                     ((uint8_t*)out->data_yuv[2]) + (size_t)component_line_idx * out->stride[2],
+                                                     width);
+                        component_line_idx++;
+                    }
+                }
+                else {
+                    const uint8_t msb_aligned = ctx->dec_common->output_bit_depth_msb_aligned;
+                    for (uint32_t line = out_lines[0].line_start; line <= out_lines[0].line_stop; line++) {
+                        inverse_rct_output_16bit_line(out_lines[0].buffer_out[line],
+                                                      out_lines[1].buffer_out[line],
+                                                      out_lines[2].buffer_out[line],
+                                                      bw,
+                                                      bit_depth,
+                                                      ((uint16_t*)out->data_yuv[0]) + (size_t)component_line_idx * out->stride[0],
+                                                      ((uint16_t*)out->data_yuv[1]) + (size_t)component_line_idx * out->stride[1],
+                                                      ((uint16_t*)out->data_yuv[2]) + (size_t)component_line_idx * out->stride[2],
+                                                      width,
+                                                      msb_aligned);
+                        component_line_idx++;
+                    }
+                }
+            }
+            else {
+                int32_t* rct_comps[MAX_COMPONENTS_NUM] = {rct_tmp_buffer, rct_tmp_buffer + width, rct_tmp_buffer + 2 * width};
+                for (uint32_t line = out_lines[0].line_start; line <= out_lines[0].line_stop; line++) {
+                    for (c = 0; c < 3; c++) {
+                        memcpy(rct_comps[c], out_lines[c].buffer_out[line], width * sizeof(int32_t));
+                    }
+                    inverse_rct(rct_comps, width, 1);
+                    for (c = 0; c < 3; c++) {
+                        output_line(ctx, c, rct_comps[c], component_line_idx, width, out);
+                    }
+                    component_line_idx++;
+                }
             }
         }
     }
@@ -853,11 +893,11 @@ static void transform_precinct_all(const pi_t* pi, svt_jpeg_xs_decoder_instance_
  * end of the previous slice in the vertical IDWT, so they are computed once both slices got far
  * enough - by whichever of the two threads gets there second (see sync_boundary_arrivals).
  *
- * With recalc == 0 the caller is the thread of the previous slice: its IDWT buffers still hold the
- * state left by the last lines of that slice, and the transform simply goes on. With recalc == 1
- * the caller is the thread of next_slice itself, and the state is first rebuilt from the
- * coefficients of the two preceding precinct lines - the same as svt_jpeg_xs_decode_final_slice_overlap
- * does when the slices are not synchronized, which gives the same result. */
+ * With recalc == 0 the caller's thread_ctx IDWT buffers already hold the exact live state left at
+ * first_line_idx (either because the caller just finished the previous slice, or because this worker
+ * processed the previous slice consecutively in the same frame), so the transform simply continues.
+ * With recalc == 1 the state is first rebuilt from the coefficients of the two preceding precinct
+ * lines - the same as svt_jpeg_xs_decode_final_slice_overlap does when slices are not synchronized. */
 static void decode_slice_boundary(const pi_t* pi, svt_jpeg_xs_decoder_instance_t* ctx,
                                   svt_jpeg_xs_decoder_thread_context* thread_ctx, uint32_t next_slice, int recalc,
                                   svt_jpeg_xs_image_buffer_t* out) {
@@ -877,7 +917,8 @@ static void decode_slice_boundary(const pi_t* pi, svt_jpeg_xs_decoder_instance_t
                                           shift);
         }
     }
-    for (uint32_t line = 0; line < MIN(2, next_slice_lines); line++) {
+    const uint32_t boundary_lines = MIN(2, next_slice_lines);
+    for (uint32_t line = 0; line < boundary_lines; line++) {
         transform_precinct_all(pi,
                                ctx,
                                first_line_idx + line,
@@ -887,6 +928,9 @@ static void decode_slice_boundary(const pi_t* pi, svt_jpeg_xs_decoder_instance_t
                                out,
                                shift);
     }
+    thread_ctx->idwt_state_ctx = ctx;
+    thread_ctx->idwt_state_gen = ctx->idwt_state_gen;
+    thread_ctx->idwt_state_next_precinct = first_line_idx + boundary_lines;
 }
 
 /* One side of the boundary between slices boundary and boundary + 1 is done. Returns 1 when the
@@ -966,7 +1010,12 @@ SvtJxsErrorType_t svt_jpeg_xs_decode_slice(svt_jpeg_xs_decoder_instance_t* ctx, 
                 return ret;
             }
 
-            inv_precinct_calculate_data(precinct, pi, picture_header_dynamic->hdr_Qpih);
+            /* Skip the separate dequant + inv_sign pass when unpack_precinct() already ran the
+             * fused deadzone kernel. Keep this predicate strictly in sync with fuse_dq in Packing.c. */
+            if (!(picture_header_dynamic->hdr_Fs == 0 && picture_header_dynamic->hdr_Qpih == QUANT_TYPE_DEADZONE &&
+                  unpack_data_dequant_inv_sign != NULL)) {
+                inv_precinct_calculate_data(precinct, pi, picture_header_dynamic->hdr_Qpih);
+            }
 
             //Swap pointers in precincts_top
             thread_ctx->precincts_top[pi->precincts_col_num] = thread_ctx->precincts_top[column];
@@ -976,9 +1025,18 @@ SvtJxsErrorType_t svt_jpeg_xs_decode_slice(svt_jpeg_xs_decoder_instance_t* ctx, 
         //Once the 2nd line is unpacked (the only line of a 1-line last slice) this slice's side of the
         //boundary with the previous slice is done; if that slice is done as well, compute the boundary here.
         //It goes before this slice's own IDWT state is set up below, as both use the same buffers.
+        //Note: idwt_state_* matches first_line_idx only when this worker ran the immediately preceding
+        //precinct of the same (ctx, idwt_state_gen) frame (e.g., consecutive slices in a 4-slice batch),
+        //which means its scratch buffers already hold the exact live IDWT state and need_recalc == 0.
+        int boundary_done = 0;
         if (ctx->sync_slices_idwt && slice && line == MIN(1, lines_per_slice - 1)) {
             if (slice_boundary_arrive(ctx, slice - 1)) {
-                decode_slice_boundary(pi, ctx, thread_ctx, slice, 1, out);
+                const uint32_t first_line_idx = slice * pi->precincts_per_slice;
+                const int need_recalc = !(thread_ctx->idwt_state_ctx == ctx &&
+                                          thread_ctx->idwt_state_gen == ctx->idwt_state_gen &&
+                                          thread_ctx->idwt_state_next_precinct == first_line_idx);
+                decode_slice_boundary(pi, ctx, thread_ctx, slice, need_recalc, out);
+                boundary_done = 1;
             }
         }
 
@@ -1005,17 +1063,24 @@ SvtJxsErrorType_t svt_jpeg_xs_decode_slice(svt_jpeg_xs_decoder_instance_t* ctx, 
             if ((line < 1) && slice) {
                 continue;
             }
-            //slice index 0 does not need recalculation
+            //slice index 0 does not need recalculation; if decode_slice_boundary just ran for
+            //this slice's first two lines, thread_ctx's IDWT buffers already hold the exact
+            //state needed for precinct_line_idx + 1.
             if ((line == 1) && slice) {
-                uint32_t precint_idx_to_init = precinct_line_idx + 1;
-                for (uint32_t c = 0; c < pi->comps_num; c++) {
-                    transform_precinct_initialize(pi,
-                                                  ctx,
-                                                  c,
-                                                  precint_idx_to_init,
-                                                  thread_ctx->precinct_components_tmp_buffer[c],
-                                                  thread_ctx->precinct_idwt_tmp_buffer[c],
-                                                  picture_header_dynamic->hdr_Fq);
+                if (!boundary_done) {
+                    uint32_t precint_idx_to_init = precinct_line_idx + 1;
+                    for (uint32_t c = 0; c < pi->comps_num; c++) {
+                        transform_precinct_initialize(pi,
+                                                      ctx,
+                                                      c,
+                                                      precint_idx_to_init,
+                                                      thread_ctx->precinct_components_tmp_buffer[c],
+                                                      thread_ctx->precinct_idwt_tmp_buffer[c],
+                                                      picture_header_dynamic->hdr_Fq);
+                    }
+                    thread_ctx->idwt_state_ctx = ctx;
+                    thread_ctx->idwt_state_gen = ctx->idwt_state_gen;
+                    thread_ctx->idwt_state_next_precinct = precint_idx_to_init;
                 }
             }
             else { // (line > 1)
@@ -1027,6 +1092,9 @@ SvtJxsErrorType_t svt_jpeg_xs_decode_slice(svt_jpeg_xs_decoder_instance_t* ctx, 
                                        thread_ctx->rct_tmp_buffer,
                                        out,
                                        picture_header_dynamic->hdr_Fq);
+                thread_ctx->idwt_state_ctx = ctx;
+                thread_ctx->idwt_state_gen = ctx->idwt_state_gen;
+                thread_ctx->idwt_state_next_precinct = precinct_line_idx + 1;
             }
         }
     }

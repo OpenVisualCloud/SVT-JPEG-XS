@@ -54,20 +54,25 @@ void* thread_final_stage_kernel(void* input_ptr) {
 
         OutItem* item = &sync_output_ringbuffer[dec_ctx->sync_output_frame_idx];
 
+        const uint32_t slice_count = input_buffer_ptr->slice_count ? input_buffer_ptr->slice_count : 1u;
+
         //Without sync_slices_idwt the IDWT between slices is done below, once the slices on both sides are decoded
         if (!dec_ctx->sync_slices_idwt) {
-            SVT_ATOMIC_STORE32(&dec_ctx->slices_decoded[input_buffer_ptr->slice_id], 1);
+            assert(slice_count == 1u);
+            for (uint32_t s = 0; s < slice_count; s++) {
+                SVT_ATOMIC_STORE32(&dec_ctx->slices_decoded[input_buffer_ptr->slice_id + s], 1);
+            }
         }
 
         if (item->in_use == 0) {
             item->in_use = 1;
             item->ready_to_send = 0;
-            item->received_slices = 1;
+            item->received_slices = slice_count;
             item->frame_num = dec_ctx->frame_num;
             item->wrapper_ptr_decoder_ctx = wrapper_ptr_decoder_ctx;
             item->sync_output_frame_idx = dec_ctx->sync_output_frame_idx;
             item->dec_input = dec_ctx->dec_input;
-            item->frame_error_slice = 0;
+            item->frame_error_slice = input_buffer_ptr->frame_error ? input_buffer_ptr->slice_id : 0;
             item->frame_error = input_buffer_ptr->frame_error;
             item->slice_next_to_recalc = 0;
         }
@@ -77,7 +82,7 @@ void* thread_final_stage_kernel(void* input_ptr) {
             assert(item->wrapper_ptr_decoder_ctx == wrapper_ptr_decoder_ctx);
             assert(item->sync_output_frame_idx == dec_ctx->sync_output_frame_idx);
             assert(item->dec_input.user_prv_ctx_ptr == dec_ctx->dec_input.user_prv_ctx_ptr);
-            item->received_slices++;
+            item->received_slices += slice_count;
             if (input_buffer_ptr->frame_error &&
                 (item->frame_error == 0 || item->frame_error_slice > input_buffer_ptr->slice_id)) {
                 //Keep only first error

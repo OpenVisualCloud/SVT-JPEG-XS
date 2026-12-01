@@ -117,17 +117,16 @@ void *final_stage_kernel(void *input_ptr) {
         }
 
         pcs_ptr = (PictureControlSet *)pack_result->pcs_wrapper_ptr->object_ptr;
-        pcs_ptr->slice_cnt++;
+        const uint32_t sc = pack_result->slice_count ? pack_result->slice_count : 1u;
+        pcs_ptr->slice_cnt += sc;
         pcs_ptr->frame_error |= pack_result->slice_error;
-        if (pcs_ptr->enc_common->lossless_enable) {
-            pcs_ptr->slice_real_bytes_arr[pack_result->slice_idx] = pack_result->slice_real_bytes;
-        }
 
 #ifdef FLAG_DEADLOCK_DETECT
         printf("Receive Frame=%llu slice_idx=%d\n", pcs_ptr->frame_number, pack_result->slice_idx);
 #endif
 
         if (pcs_ptr->enc_common->slice_packetization_mode) {
+            assert(sc == 1u);
             pcs_ptr->slice_ready_to_release_arr[pack_result->slice_idx] = 1;
         }
 

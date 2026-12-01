@@ -10,9 +10,13 @@
 #include "DecHandle.h"
 #include "DecThreads.h"
 
+#define DEC_SLICE_BATCH_MAX 4
+
 typedef struct {
     const uint8_t* bitstream_buf;
     size_t bitstream_buf_size;
+    uint32_t slice_sizes[DEC_SLICE_BATCH_MAX];
+    uint32_t slice_count;
 
     ObjectWrapper_t* wrapper_ptr_decoder_ctx;
     svt_jpeg_xs_image_buffer_t image_buffer;
