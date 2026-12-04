@@ -171,47 +171,47 @@ echo "CSV ready, entering test matrix loop"
 MATRIX=(
     # 1080p yuva422 (4:2:2:4) 8-bit - 4.0 BPP Thread Scaling. Baselines calibrated from the
     # CI runner's own measurements (dev-sandbox numbers were faster/slower than this host).
-    "1080p60_yuva422p8|1920|1080|8|yuva422|60|4.0|1|SYNTH:yuva422|114/84|181/129"
-    "1080p60_yuva422p8|1920|1080|8|yuva422|60|4.0|8|SYNTH:yuva422|660/493|960/690"
+    "1080p60_yuva422p8|1920|1080|8|yuva422|60|4.0|1|SYNTH:yuva422|118/89|195/133"
+    "1080p60_yuva422p8|1920|1080|8|yuva422|60|4.0|8|SYNTH:yuva422|685/516|1053/715"
 
     # 1080p rgba/yuva444 (4:4:4:4) 8-bit - 5.0 BPP Thread Scaling.
-    "1080p60_yuva444p8|1920|1080|8|rgba|60|5.0|1|SYNTH:yuva444|94/70|140/102"
-    "1080p60_yuva444p8|1920|1080|8|rgba|60|5.0|8|SYNTH:yuva444|545/406|727/544"
+    "1080p60_yuva444p8|1920|1080|8|rgba|60|5.0|1|SYNTH:yuva444|97/72|151/105"
+    "1080p60_yuva444p8|1920|1080|8|rgba|60|5.0|8|SYNTH:yuva444|558/421|804/558"
 
     # 1080p 422p 10-bit - 1.5 BPP Thread Scaling
-    "1080p60_422p10|1920|1080|10|yuv422|60|1.5|1|encoder_tests/touchdown_1080p_yuv422p_10_bit_le_60_frames.yuv|179/133|308/218"
-    "1080p60_422p10|1920|1080|10|yuv422|60|1.5|8|encoder_tests/touchdown_1080p_yuv422p_10_bit_le_60_frames.yuv|849/771|1537/1115"
+    "1080p60_422p10|1920|1080|10|yuv422|60|1.5|1|encoder_tests/touchdown_1080p_yuv422p_10_bit_le_60_frames.yuv|188/141|329/232"
+    "1080p60_422p10|1920|1080|10|yuv422|60|1.5|8|encoder_tests/touchdown_1080p_yuv422p_10_bit_le_60_frames.yuv|854/818|1665/1211"
 
     # 1080p 422p 10-bit - 3.0 BPP Thread Scaling
-    "1080p60_422p10|1920|1080|10|yuv422|60|3.0|1|encoder_tests/touchdown_1080p_yuv422p_10_bit_le_60_frames.yuv|168/126|257/189"
-    "1080p60_422p10|1920|1080|10|yuv422|60|3.0|8|encoder_tests/touchdown_1080p_yuv422p_10_bit_le_60_frames.yuv|841/733|1321/984"
+    "1080p60_422p10|1920|1080|10|yuv422|60|3.0|1|encoder_tests/touchdown_1080p_yuv422p_10_bit_le_60_frames.yuv|177/132|275/198"
+    "1080p60_422p10|1920|1080|10|yuv422|60|3.0|8|encoder_tests/touchdown_1080p_yuv422p_10_bit_le_60_frames.yuv|853/770|1435/1055"
 
     # 1080p 420p 10-bit - 1.5 BPP Thread Scaling
-    "1080p60_420p10|1920|1080|10|yuv420|60|1.5|1|encoder_tests/touchdown_1080p_yuv420p_10_bit_le_60_frames.yuv|209/159|367/252"
-    "1080p60_420p10|1920|1080|10|yuv420|60|1.5|8|encoder_tests/touchdown_1080p_yuv420p_10_bit_le_60_frames.yuv|1120/931|1927/1345"
+    "1080p60_420p10|1920|1080|10|yuv420|60|1.5|1|encoder_tests/touchdown_1080p_yuv420p_10_bit_le_60_frames.yuv|214/165|390/262"
+    "1080p60_420p10|1920|1080|10|yuv420|60|1.5|8|encoder_tests/touchdown_1080p_yuv420p_10_bit_le_60_frames.yuv|1143/962|2090/1413"
 
     # 1080p 420p 10-bit - 3.0 BPP Thread Scaling
-    "1080p60_420p10|1920|1080|10|yuv420|60|3.0|1|encoder_tests/touchdown_1080p_yuv420p_10_bit_le_60_frames.yuv|189/145|298/216"
-    "1080p60_420p10|1920|1080|10|yuv420|60|3.0|8|encoder_tests/touchdown_1080p_yuv420p_10_bit_le_60_frames.yuv|1093/850|1600/1173"
+    "1080p60_420p10|1920|1080|10|yuv420|60|3.0|1|encoder_tests/touchdown_1080p_yuv420p_10_bit_le_60_frames.yuv|195/149|316/222"
+    "1080p60_420p10|1920|1080|10|yuv420|60|3.0|8|encoder_tests/touchdown_1080p_yuv420p_10_bit_le_60_frames.yuv|1118/875|1730/1217"
 
     # 1080p 422p 8-bit - 1.5 BPP Thread Scaling
-    "1080p60_422p8|1920|1080|8|yuv422|60|1.5|1|encoder_tests/touchdown_1080p_yuv422p_8_bit_60_frames.yuv|185/135|329/229"
-    "1080p60_422p8|1920|1080|8|yuv422|60|1.5|8|encoder_tests/touchdown_1080p_yuv422p_8_bit_60_frames.yuv|1067/788|1737/1206"
+    "1080p60_422p8|1920|1080|8|yuv422|60|1.5|1|encoder_tests/touchdown_1080p_yuv422p_8_bit_60_frames.yuv|195/144|361/239"
+    "1080p60_422p8|1920|1080|8|yuv422|60|1.5|8|encoder_tests/touchdown_1080p_yuv422p_8_bit_60_frames.yuv|1120/839|1916/1255"
 
     # 1080p 422p 8-bit - 3.0 BPP Thread Scaling
-    "1080p60_422p8|1920|1080|8|yuv422|60|3.0|1|encoder_tests/touchdown_1080p_yuv422p_8_bit_60_frames.yuv|174/128|271/198"
-    "1080p60_422p8|1920|1080|8|yuv422|60|3.0|8|encoder_tests/touchdown_1080p_yuv422p_8_bit_60_frames.yuv|1006/749|1473/1062"
+    "1080p60_422p8|1920|1080|8|yuv422|60|3.0|1|encoder_tests/touchdown_1080p_yuv422p_8_bit_60_frames.yuv|183/135|297/204"
+    "1080p60_422p8|1920|1080|8|yuv422|60|3.0|8|encoder_tests/touchdown_1080p_yuv422p_8_bit_60_frames.yuv|1058/790|1622/1090"
 
     # 1080p 422p 10-bit - 3.0 BPP - MSB-aligned input/output.
-    "1080p60_422p10_msb|1920|1080|10|yuv422|60|3.0|8|encoder_tests/touchdown_1080p_yuv422p_10_bit_le_60_frames.yuv|820/755|1306/960|--input-msb-aligned 1|--output-msb-aligned 1"
+    "1080p60_422p10_msb|1920|1080|10|yuv422|60|3.0|8|encoder_tests/touchdown_1080p_yuv422p_10_bit_le_60_frames.yuv|845/791|1431/979|--input-msb-aligned 1|--output-msb-aligned 1"
 
     # 1080p planar RGB (3-component, unsubsampled) 8-bit - 4.0 BPP Thread Scaling, encoder-side
     # reversible colour transform enabled (--color-transform 1, RCT, Cpih=1). Requires
     # --colour-format rgb and --profile latency (already the default). The decoder
     # applies the inverse RCT per precinct in the --lp slice workers, so decode scales with
     # threads like non-RCT decode.
-    "1080p60_rgb8_rct|1920|1080|8|rgb|60|4.0|1|SYNTH:yuv444|136/101|233/174|--color-transform 1 --profile latency"
-    "1080p60_rgb8_rct|1920|1080|8|rgb|60|4.0|8|SYNTH:yuv444|790/589|1215/862|--color-transform 1 --profile latency"
+    "1080p60_rgb8_rct|1920|1080|8|rgb|60|4.0|1|SYNTH:yuv444|163/120|258/183|--color-transform 1 --profile latency"
+    "1080p60_rgb8_rct|1920|1080|8|rgb|60|4.0|8|SYNTH:yuv444|930/693|1336/905|--color-transform 1 --profile latency"
 
     # 1080p 422p 10-bit true lossless (--lossless 1, Fq=0) Thread Scaling. --bpp is passed but
     # ignored by the encoder in this mode (kept only for CSV-column consistency with the other
@@ -224,20 +224,20 @@ MATRIX=(
     # 2.4 GiB peak already tolerated for the yuva444p8 (bpp=5.0) row above, so the ramdisk does
     # not need to grow.
     # Baselines calibrated on the CI runner (jpeg-runner-1).
-    "1080p60_422p10_lossless|1920|1080|10|yuv422|60|3.0|1|encoder_tests/touchdown_1080p_yuv422p_10_bit_le_60_frames.yuv|179/130|194/176|--rc 0 --lossless 1||200"
-    "1080p60_422p10_lossless|1920|1080|10|yuv422|60|3.0|8|encoder_tests/touchdown_1080p_yuv422p_10_bit_le_60_frames.yuv|769/717|1036/913|--rc 0 --lossless 1||200"
+    "1080p60_422p10_lossless|1920|1080|10|yuv422|60|3.0|1|encoder_tests/touchdown_1080p_yuv422p_10_bit_le_60_frames.yuv|202/138|220/181|--rc 0 --lossless 1||200"
+    "1080p60_422p10_lossless|1920|1080|10|yuv422|60|3.0|8|encoder_tests/touchdown_1080p_yuv422p_10_bit_le_60_frames.yuv|775/733|1170/957|--rc 0 --lossless 1||200"
 
     # 1080p V210 (packed 10-bit 4:2:2) - 3.0 BPP Thread Scaling: exercises V210 unpack on encode
     # and fused/packed V210 output on decode.
     # Baselines calibrated on the CI runner (jpeg-runner-1, median of 5 runs).
-    "1080p60_422p10_v210|1920|1080|10|v210|60|3.0|1|SYNTH:v210|150/116|261/181||--output-format v210"
-    "1080p60_422p10_v210|1920|1080|10|v210|60|3.0|8|SYNTH:v210|861/673|1362/910||--output-format v210"
+    "1080p60_422p10_v210|1920|1080|10|v210|60|3.0|1|SYNTH:v210|156/121|279/185||--output-format v210"
+    "1080p60_422p10_v210|1920|1080|10|v210|60|3.0|8|SYNTH:v210|896/702|1440/928||--output-format v210"
 
     # 1080p 422p 10-bit - 3.0 BPP with sign sub-packet coding (Fs=1, --coding-signs 2): exercises
     # sign-aware rate control/packing on encode and unpack_sign (AVX2+BMI2 PDEP / AVX-512BW) on decode.
     # Baselines calibrated on the CI runner (jpeg-runner-1, median of 5 runs).
-    "1080p60_422p10_signs|1920|1080|10|yuv422|60|3.0|1|encoder_tests/touchdown_1080p_yuv422p_10_bit_le_60_frames.yuv|45/42|220/156|--coding-signs 2"
-    "1080p60_422p10_signs|1920|1080|10|yuv422|60|3.0|8|encoder_tests/touchdown_1080p_yuv422p_10_bit_le_60_frames.yuv|269/247|1157/830|--coding-signs 2"
+    "1080p60_422p10_signs|1920|1080|10|yuv422|60|3.0|1|encoder_tests/touchdown_1080p_yuv422p_10_bit_le_60_frames.yuv|140/103|233/162|--coding-signs 2"
+    "1080p60_422p10_signs|1920|1080|10|yuv422|60|3.0|8|encoder_tests/touchdown_1080p_yuv422p_10_bit_le_60_frames.yuv|817/601|1244/874|--coding-signs 2"
 )
 
 # run_measured cmd...: single run, prints parsed FPS (empty if unparseable or if the command

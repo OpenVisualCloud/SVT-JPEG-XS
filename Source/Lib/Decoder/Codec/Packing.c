@@ -542,17 +542,18 @@ static INLINE SvtJxsErrorType_t unpack_gclis_unary(bitstream_reader_t* bitstream
     if (unpack_gclis_unary_run == unpack_gclis_unary_run_c || *precinct_bits_left <= 0) {
         return unpack_gclis_unary_scalar(bitstream, out, count, gtli, precinct_bits_left);
     }
-    const bitstream_reader_t start = *bitstream;
+    const uint32_t start_offset = bitstream->offset;
+    const uint32_t start_bits_used = bitstream->bits_used;
     const int32_t start_bits_left = *precinct_bits_left;
     /* Positions are counted from the start of the current byte, so the load limit covers the
      * bits of this byte that were already consumed as well. */
-    uint32_t pos = bitstream->bits_used;
-    const uint32_t byte_limit = (bitstream->bits_used + (uint32_t)*precinct_bits_left) >> 3;
+    uint32_t pos = start_bits_used;
+    const uint32_t byte_limit = (start_bits_used + (uint32_t)start_bits_left) >> 3;
     int32_t err = 0;
-    const uint32_t done = unpack_gclis_unary_run(bitstream->mem + bitstream->offset, &pos, byte_limit, out, count, gtli, &err);
+    const uint32_t done = unpack_gclis_unary_run(bitstream->mem + start_offset, &pos, byte_limit, out, count, gtli, &err);
     if (!err) {
-        *precinct_bits_left -= (int32_t)(pos - bitstream->bits_used);
-        bitstream->offset += pos >> 3;
+        *precinct_bits_left -= (int32_t)(pos - start_bits_used);
+        bitstream->offset = start_offset + (pos >> 3);
         bitstream->bits_used = pos & 7;
         if (done == count) {
             return SvtJxsErrorNone;
@@ -560,7 +561,8 @@ static INLINE SvtJxsErrorType_t unpack_gclis_unary(bitstream_reader_t* bitstream
         if (unpack_gclis_unary_scalar(bitstream, out + done, count - done, gtli, precinct_bits_left) == SvtJxsErrorNone) {
             return SvtJxsErrorNone;
         }
-        *bitstream = start;
+        bitstream->offset = start_offset;
+        bitstream->bits_used = start_bits_used;
         *precinct_bits_left = start_bits_left;
     }
     return unpack_gclis_unary_scalar(bitstream, out, count, gtli, precinct_bits_left);
@@ -620,6 +622,11 @@ SvtJxsErrorType_t unpack_pred_zero_gclis_significance(bitstream_reader_t* bitstr
     count *= SIGNIFICANCE_GROUP_SIZE;
     if (leftover && !significances[group_num]) {
         count += leftover;
+    }
+
+    if (count == 0) {
+        memset(gclis, gtli, gcli_width);
+        return SvtJxsErrorNone;
     }
 
     /* On a corrupt stream the codes are moved all the same, so the groups read before the error are

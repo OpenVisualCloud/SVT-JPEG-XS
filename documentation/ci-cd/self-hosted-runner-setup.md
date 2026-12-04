@@ -34,7 +34,7 @@ build.
 ```sh
 sudo apt-get update
 sudo apt-get -y install \
-    bison clang cmake flex g++ gcc git libglib2.0-dev llvm make nasm \
+    bison clang cmake flex g++ gcc git libglib2.0-dev llvm make \
     ninja-build numactl pkg-config python3 python3-venv valgrind
 ```
 
@@ -44,7 +44,7 @@ OOMify job to build oomify.
 Self-hosted jobs assert the resulting binaries are present with a `Verify host toolchain` step:
 
 ```sh
-for t in cmake nasm make gcc g++ pkg-config ninja valgrind numactl flex bison clang; do ...
+for t in cmake make gcc g++ pkg-config ninja valgrind numactl flex bison clang; do ...
 ```
 
 The GStreamer build job additionally checks for `git`, `python3`, a working `python3 -m venv`

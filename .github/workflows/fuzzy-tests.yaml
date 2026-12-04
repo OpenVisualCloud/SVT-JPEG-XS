@@ -42,7 +42,7 @@ jobs:
     - name: 'Verify host toolchain'
       run: |
         missing=()
-        for t in cmake nasm make gcc g++ pkg-config ninja valgrind numactl flex bison clang; do
+        for t in cmake make gcc g++ pkg-config ninja valgrind numactl flex bison clang; do
           command -v "$t" >/dev/null 2>&1 || missing+=("$t")
         done
         if ((${#missing[@]})); then
@@ -97,7 +97,7 @@ jobs:
     - name: 'Verify host toolchain'
       run: |
         missing=()
-        for t in cmake nasm make gcc g++ pkg-config ninja valgrind numactl flex bison clang; do
+        for t in cmake make gcc g++ pkg-config ninja valgrind numactl flex bison clang; do
           command -v "$t" >/dev/null 2>&1 || missing+=("$t")
         done
         if ((${#missing[@]})); then
@@ -150,7 +150,7 @@ jobs:
     - name: 'Verify host toolchain'
       run: |
         missing=()
-        for t in cmake nasm make gcc g++ pkg-config ninja valgrind numactl flex bison clang; do
+        for t in cmake make gcc g++ pkg-config ninja valgrind numactl flex bison clang; do
           command -v "$t" >/dev/null 2>&1 || missing+=("$t")
         done
         if ((${#missing[@]})); then

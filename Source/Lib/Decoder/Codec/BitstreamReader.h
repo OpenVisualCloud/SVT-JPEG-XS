@@ -17,8 +17,8 @@ typedef struct bitstream_reader {
     /*TODO: Optimize mem_start and mem, remove offset.*/
     const uint8_t* mem;
     uint32_t offset;
-    uint32_t bits_used;
     uint32_t size;
+    uint32_t bits_used;
 } bitstream_reader_t;
 
 void bitstream_reader_init(bitstream_reader_t* bitstream, const uint8_t* bitstream_buf, size_t bitstream_buf_size);

@@ -15,6 +15,7 @@ extern "C" {
 void gc_histogram_16_c(const uint8_t *data, uint32_t width, uint16_t *hist);
 void gc_lossless_stats_gtli0_c(const uint8_t *data, uint32_t width, uint32_t *out_sum, uint16_t *out_zero);
 void rc_lut_derive_c(uint16_t *gc_hist, uint32_t *no_sign_tbl, uint32_t *sign_tbl, uint16_t *sig_hist);
+uint32_t count_nonzero_coeffs_deadzone_c(const uint16_t *coeffs, uint32_t width, uint8_t gtli);
 
 struct PictureControlSet;
 

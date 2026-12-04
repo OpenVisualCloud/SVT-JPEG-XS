@@ -273,18 +273,14 @@ SvtJxsErrorType_t unpack_data_avx512(bitstream_reader_t* bitstream, uint16_t* bu
  * with nibble 15 carrying the 4 sign bits when has_sign is set). Reordering into rows
  * M[k] = {plane(7-k), plane(15-k)} lets a single GF2P8AFFINEQB produce all four uint16_t
  * coefficients in little-endian lane order directly, with signs in bit 15 and gtli shift applied. */
-TARGET_GFNI_BMI2 static INLINE __m512i unpack_gfni_transpose8(__m512i all) {
-    const __m512i swap_nib_mat = _mm512_set1_epi64((long long)0x1020408001020408ULL);
-    const __m512i shuf_hi = _mm512_broadcast_i32x4(_mm_setr_epi8(3, 3, 2, 2, 1, 1, 0, 0, 11, 11, 10, 10, 9, 9, 8, 8));
-    const __m512i shuf_lo = _mm512_broadcast_i32x4(_mm_setr_epi8(7, 7, 6, 6, 5, 5, 4, 4, 15, 15, 14, 14, 13, 13, 12, 12));
-    const __m512i low_nibs = _mm512_set1_epi8(0x0F);
-    const __m512i unpack_unit = _mm512_set1_epi64((long long)0x0110022004400880ULL);
-    const __mmask64 even_rows = 0x5555555555555555ULL;
-
-    const __m512i sw = _mm512_gf2p8affine_epi64_epi8(all, swap_nib_mat, 0);
-    const __m512i hi_nib = _mm512_mask_shuffle_epi8(_mm512_shuffle_epi8(sw, shuf_hi), even_rows, all, shuf_hi);
-    const __m512i lo_nib = _mm512_mask_shuffle_epi8(_mm512_shuffle_epi8(all, shuf_lo), even_rows, sw, shuf_lo);
-    const __m512i mat = _mm512_ternarylogic_epi64(lo_nib, hi_nib, low_nibs, 0xE4);
+TARGET_GFNI_BMI2 static SVT_ALWAYS_INLINE __m512i unpack_gfni_transpose8(__m512i all, __m512i shuf_hi, __m512i shuf_lo,
+                                                                         __m512i low_nibs, __m512i odd_bytes,
+                                                                         __m512i unpack_unit) {
+    const __m512i h = _mm512_shuffle_epi8(all, shuf_hi);
+    const __m512i l = _mm512_shuffle_epi8(all, shuf_lo);
+    const __m512i p_even = _mm512_ternarylogic_epi32(_mm512_srli_epi16(l, 4), h, low_nibs, 0xE4);
+    const __m512i p_odd = _mm512_ternarylogic_epi32(l, _mm512_slli_epi16(h, 4), low_nibs, 0xE4);
+    const __m512i mat = _mm512_ternarylogic_epi32(p_even, p_odd, odd_bytes, 0xD8);
     return _mm512_gf2p8affine_epi64_epi8(unpack_unit, mat, 0);
 }
 
@@ -300,9 +296,14 @@ static SVT_ALWAYS_INLINE uint64_t dequant_deadzone_inv_sign_u64(uint64_t out, __
     return (uint64_t)_mm_cvtsi128_si64(_mm_mask_sub_epi16(mag_dq, neg, zero_128, mag_dq));
 }
 
-TARGET_GFNI_BMI2_POPCNT static SVT_ALWAYS_INLINE void unpack_n_groups_avx512_gfni_impl(
-    uint8_t* gclis, uint8_t gtli, reader_short_t* r, uint16_t* buf, uint32_t n_groups, uint32_t safe_bytes,
-    const int has_sign, const int fuse_dq) {
+/* gtli_mode: 0 = compile-time gtli == 0, 1 = compile-time gtli > 0, 2 = runtime gtli. */
+TARGET_GFNI_BMI2_POPCNT static SVT_ALWAYS_INLINE void unpack_n_groups_avx512_gfni_impl(uint8_t* gclis, uint8_t gtli_arg,
+                                                                                       reader_short_t* r, uint16_t* buf,
+                                                                                       uint32_t n_groups, uint32_t safe_bytes,
+                                                                                       const int has_sign, const int fuse_dq,
+                                                                                       const int gtli_mode) {
+    const uint8_t gtli = (gtli_mode == 0) ? 0u : gtli_arg;
+    const int gtli_nonzero = (gtli_mode == 0) ? 0 : ((gtli_mode == 1) ? 1 : (gtli != 0));
     uint8_t* const base = r->mem;
     uint32_t nib = r->bits_used ? 1u : 0u;
     uint32_t group = 0;
@@ -310,20 +311,25 @@ TARGET_GFNI_BMI2_POPCNT static SVT_ALWAYS_INLINE void unpack_n_groups_avx512_gfn
     memset(buf, 0, (size_t)n_groups * GROUP_SIZE * sizeof(uint16_t));
 
     const __m512i gtli_vec = _mm512_set1_epi8((char)gtli);
-    const __m128i gtli_vec128 = _mm_set1_epi8((char)gtli);
+    const __m128i gtli_vec128 = _mm512_castsi512_si128(gtli_vec);
     const __m128i gtli4_shift = _mm_cvtsi32_si128(4 * gtli);
     /* Dual invariant for the fast path: size = gcli - gtli <= 14 (single 64-bit load even on odd
      * nibble alignment) and gcli <= TRUNCATION_MAX (shifting planes left by 4*gtli never reaches
      * sign nibble 15). Both hold iff gcli <= (gtli == 0 ? 14 : 15). */
-    const __m512i max_fast_gcli = _mm512_set1_epi8((char)(gtli == 0 ? 14u : TRUNCATION_MAX));
+    const __m512i max_fast_gcli = _mm512_set1_epi8((char)(gtli_nonzero ? TRUNCATION_MAX : 14u));
     const __m512i zero = _mm512_setzero_si512();
     const __m128i zero_128 = _mm_setzero_si128();
     const __m512i one = _mm512_set1_epi64(1);
     const __m512i sixty_four = _mm512_set1_epi64(64);
     const __m512i top_nib_mask = _mm512_set1_epi64((long long)0xF000000000000000ULL);
     const __m512i bswap64_mask = _mm512_broadcast_i32x4(_mm_setr_epi8(7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8));
+    const __m512i shuf_hi = _mm512_broadcast_i32x4(_mm_setr_epi8(3, 3, 2, 2, 1, 1, 0, 0, 11, 11, 10, 10, 9, 9, 8, 8));
+    const __m512i shuf_lo = _mm512_broadcast_i32x4(_mm_setr_epi8(7, 7, 6, 6, 5, 5, 4, 4, 15, 15, 14, 14, 13, 13, 12, 12));
+    const __m512i low_nibs = _mm512_set1_epi8(0x0F);
+    const __m512i odd_bytes = _mm512_set1_epi16((short)0xFF00);
+    const __m512i unpack_unit = _mm512_set1_epi64((long long)0x0110022004400880ULL);
     const __m512i sign_mask_neg = _mm512_set1_epi16((short)(~BITSTREAM_MASK_SIGN));
-    const __m512i gtli_move_vec = _mm512_set1_epi16((short)((gtli > 0 && gtli <= TRUNCATION_MAX) ? (1u << (gtli - 1)) : 0u));
+    const __m512i gtli_move_vec = _mm512_set1_epi16((short)((gtli_nonzero && gtli <= TRUNCATION_MAX) ? (1u << (gtli - 1)) : 0u));
     const __m128i sign_mask_neg_128 = _mm512_castsi512_si128(sign_mask_neg);
     const __m128i gtli_move_128 = _mm512_castsi512_si128(gtli_move_vec);
 
@@ -379,8 +385,9 @@ TARGET_GFNI_BMI2_POPCNT static SVT_ALWAYS_INLINE void unpack_n_groups_avx512_gfn
                  * below 3 active groups, scalar BMI2 PEXT avoids gather/prefix-sum overhead. */
                 if (_mm_popcnt_u32(m8) >= 3) {
                     const uint32_t rem = MIN(chunk - sub, 8u);
-                    const __mmask16 gmask = (__mmask16)((1u << rem) - 1);
-                    const __m128i planes8 = _mm_subs_epu8(_mm_maskz_loadu_epi8(gmask, g_ptr + sub), gtli_vec128);
+                    const __m128i raw_g = (rem == 8u) ? _mm_loadl_epi64((const __m128i*)(g_ptr + sub))
+                                                      : _mm_maskz_loadu_epi8((__mmask16)((1u << rem) - 1u), g_ptr + sub);
+                    const __m128i planes8 = gtli_nonzero ? _mm_subs_epu8(raw_g, gtli_vec128) : raw_g;
                     const __m512i sizes = _mm512_cvtepu8_epi64(planes8);
                     const __m512i steps = has_sign ? _mm512_mask_add_epi64(zero, (__mmask8)m8, sizes, one) : sizes;
 
@@ -405,31 +412,35 @@ TARGET_GFNI_BMI2_POPCNT static SVT_ALWAYS_INLINE void unpack_n_groups_avx512_gfn
                     __m512i all;
                     if (has_sign) {
                         __m512i planes = _mm512_srlv_epi64(_mm512_slli_epi64(aligned, 4), rshift);
-                        if (gtli) {
+                        if (gtli_nonzero) {
                             planes = _mm512_sll_epi64(planes, gtli4_shift);
                         }
-                        all = _mm512_or_si512(planes, _mm512_and_si512(aligned, top_nib_mask));
+                        all = _mm512_ternarylogic_epi64(planes, aligned, top_nib_mask, 0xF8);
                     }
                     else {
                         __m512i planes = _mm512_srlv_epi64(aligned, rshift);
-                        if (gtli) {
+                        if (gtli_nonzero) {
                             planes = _mm512_sll_epi64(planes, gtli4_shift);
                         }
                         all = planes;
                     }
-                    __m512i out = unpack_gfni_transpose8(all);
+                    __m512i out = unpack_gfni_transpose8(all, shuf_hi, shuf_lo, low_nibs, odd_bytes, unpack_unit);
                     if (fuse_dq) {
-                        const __m512i mag = _mm512_and_si512(out, sign_mask_neg);
-                        const __mmask32 nz = _mm512_test_epi16_mask(mag, mag);
-                        const __m512i mag_dq = _mm512_mask_mov_epi16(mag, nz, _mm512_or_si512(mag, gtli_move_vec));
+                        __m512i mag = _mm512_and_si512(out, sign_mask_neg);
+                        if (gtli_nonzero) {
+                            /* Fast path guarantees gcli <= 15 so bits 0..gtli-1 of mag are 0:
+                             * mag + (1 << (gtli - 1)) is bit-exact with mag | (1 << (gtli - 1)). */
+                            const __mmask32 nz = _mm512_test_epi16_mask(mag, mag);
+                            mag = _mm512_mask_add_epi16(mag, nz, mag, gtli_move_vec);
+                        }
                         const __mmask32 neg = _mm512_movepi16_mask(out);
-                        out = _mm512_mask_sub_epi16(mag_dq, neg, zero, mag_dq);
+                        out = _mm512_mask_sub_epi16(mag, neg, zero, mag);
                     }
-                    if (rem == 8) {
+                    if (rem == 8u) {
                         _mm512_storeu_si512((void*)(dst + (size_t)sub * GROUP_SIZE), out);
                     }
                     else {
-                        _mm512_mask_storeu_epi64(dst + (size_t)sub * GROUP_SIZE, (__mmask8)gmask, out);
+                        _mm512_mask_storeu_epi64(dst + (size_t)sub * GROUP_SIZE, (__mmask8)((1u << rem) - 1u), out);
                     }
                     nib += total_nibs;
                 }
@@ -521,17 +532,22 @@ tail:
 
 TARGET_GFNI_BMI2_POPCNT static void unpack_n_groups_avx512_gfni(uint8_t* gclis, uint8_t gtli, reader_short_t* r, uint16_t* buf,
                                                                 uint32_t n_groups, uint32_t safe_bytes) {
-    unpack_n_groups_avx512_gfni_impl(gclis, gtli, r, buf, n_groups, safe_bytes, 1, 0);
+    unpack_n_groups_avx512_gfni_impl(gclis, gtli, r, buf, n_groups, safe_bytes, 1, 0, 2);
 }
 
 TARGET_GFNI_BMI2_POPCNT static void unpack_n_groups_nosign_avx512_gfni(uint8_t* gclis, uint8_t gtli, reader_short_t* r, uint16_t* buf,
                                                                        uint32_t n_groups, uint32_t safe_bytes) {
-    unpack_n_groups_avx512_gfni_impl(gclis, gtli, r, buf, n_groups, safe_bytes, 0, 0);
+    unpack_n_groups_avx512_gfni_impl(gclis, gtli, r, buf, n_groups, safe_bytes, 0, 0, 2);
 }
 
-TARGET_GFNI_BMI2_POPCNT static void unpack_n_groups_dq_avx512_gfni(uint8_t* gclis, uint8_t gtli, reader_short_t* r, uint16_t* buf,
-                                                                   uint32_t n_groups, uint32_t safe_bytes) {
-    unpack_n_groups_avx512_gfni_impl(gclis, gtli, r, buf, n_groups, safe_bytes, 1, 1);
+TARGET_GFNI_BMI2_POPCNT static void unpack_n_groups_dq_gtli_avx512_gfni(uint8_t* gclis, uint8_t gtli, reader_short_t* r,
+                                                                        uint16_t* buf, uint32_t n_groups, uint32_t safe_bytes) {
+    unpack_n_groups_avx512_gfni_impl(gclis, gtli, r, buf, n_groups, safe_bytes, 1, 1, 1);
+}
+
+TARGET_GFNI_BMI2_POPCNT static void unpack_n_groups_dq_gtli0_avx512_gfni(uint8_t* gclis, reader_short_t* r, uint16_t* buf,
+                                                                         uint32_t n_groups, uint32_t safe_bytes) {
+    unpack_n_groups_avx512_gfni_impl(gclis, 0, r, buf, n_groups, safe_bytes, 1, 1, 0);
 }
 
 SvtJxsErrorType_t unpack_data_dequant_inv_sign_avx512_gfni(bitstream_reader_t* bitstream, uint16_t* buf, uint32_t w,
@@ -558,11 +574,21 @@ SvtJxsErrorType_t unpack_data_dequant_inv_sign_avx512_gfni(bitstream_reader_t* b
     reader_short_t reader;
     reader.mem = (uint8_t*)(bitstream->mem) + bitstream->offset;
     reader.bits_used = bitstream->bits_used;
-    unpack_n_groups_dq_avx512_gfni(gclis, gtli, &reader, buf, group_num, safe_bytes);
-    if (leftover) {
-        uint16_t buf_tmp[GROUP_SIZE];
-        unpack_n_groups_dq_avx512_gfni(gclis + group_num, gtli, &reader, buf_tmp, 1, 0);
-        memcpy(buf + (size_t)group_num * GROUP_SIZE, buf_tmp, sizeof(uint16_t) * leftover);
+    if (gtli) {
+        unpack_n_groups_dq_gtli_avx512_gfni(gclis, gtli, &reader, buf, group_num, safe_bytes);
+        if (leftover) {
+            uint16_t buf_tmp[GROUP_SIZE];
+            unpack_n_groups_dq_gtli_avx512_gfni(gclis + group_num, gtli, &reader, buf_tmp, 1, 0);
+            memcpy(buf + (size_t)group_num * GROUP_SIZE, buf_tmp, sizeof(uint16_t) * leftover);
+        }
+    }
+    else {
+        unpack_n_groups_dq_gtli0_avx512_gfni(gclis, &reader, buf, group_num, safe_bytes);
+        if (leftover) {
+            uint16_t buf_tmp[GROUP_SIZE];
+            unpack_n_groups_dq_gtli0_avx512_gfni(gclis + group_num, &reader, buf_tmp, 1, 0);
+            memcpy(buf + (size_t)group_num * GROUP_SIZE, buf_tmp, sizeof(uint16_t) * leftover);
+        }
     }
     bitstream->offset = (uint32_t)(reader.mem - bitstream->mem);
     bitstream->bits_used = reader.bits_used;

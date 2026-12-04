@@ -16,7 +16,6 @@ check_both_flags_add(-msse4.1)
 
 file(GLOB all_files
     "*.h"
-    "*.asm"
     "*.c")
 
 add_library(DECODER_ASM_SSE4_1 OBJECT ${all_files})

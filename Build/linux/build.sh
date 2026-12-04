@@ -57,7 +57,6 @@ echo_help() {
 Usage: $0 [OPTION] ... -- [OPTIONS FOR CMAKE]
 
 -a, --all, all          Builds release and debug
-    --asm, asm=*        Set assembly compiler [$ASM]
 -b, --bindir, bindir=*  Directory to install binaries
     --cc, cc=*          Set C compiler [$CC]
     --cxx, cxx=*        Set CXX compiler [$CXX]
@@ -215,11 +214,6 @@ parse_options() {
         case $(printf %s "$1" | tr '[:upper:]' '[:lower:]') in
         help) echo_help && ${IN_SCRIPT:-false} && exit ;;
         all) build_debug=true build_release=true && shift ;;
-        asm=*)
-            check_executable "${1#*=}" &&
-                CMAKE_EXTRA_FLAGS="$CMAKE_EXTRA_FLAGS -DCMAKE_ASM_NASM_COMPILER=$(check_executable -p "${1#*=}")"
-            shift
-            ;;
         bindir=*)
             CMAKE_EXTRA_FLAGS="$CMAKE_EXTRA_FLAGS -DCMAKE_INSTALL_BINDIR=${1#*=}"
             shift
@@ -336,7 +330,7 @@ else
             toolchain) parse_options toolchain="$2" && shift ;;
             test) parse_options tests && shift ;;
             verbose) parse_options verbose && shift ;;
-            asm | bindir | cc | cxx | gen | jobs | lto | pgo | prefix | sanitizer | target_system)
+            bindir | cc | cxx | gen | jobs | lto | pgo | prefix | sanitizer | target_system)
                 parse_equal_option "$1" "$2"
                 case $1 in
                 *=*) shift ;;
@@ -429,7 +423,6 @@ else
             match=$(printf %s "$1" | tr '[:upper:]' '[:lower:]')
             case $match in
             all) parse_options release debug && shift ;;
-            asm=*) parse_options asm="${1#*=}" && shift ;;
             bindir=*) parse_options bindir="${1#*=}" && shift ;;
             cc=*) parse_options cc="${1#*=}" && shift ;;
             cxx=*) parse_options cxx="${1#*=}" && shift ;;

@@ -17,10 +17,14 @@ void precinct_quantization(PictureControlSet *pcs_ptr, pi_t *pi, precinct_enc_t 
             struct band_data_enc *band = &precinct->bands[c][b];
             uint32_t height_lines = precinct->p_info->b_info[c][b].height;
 
-            /*Not call Quanization when nothing will be quantized If gtli == 0,
-              * because input and output is on that same buffer.*/
+            /*Skip quantization when gtli == 0 (no-op in-place) or when every group on a line
+             * has gcli <= gtli (pack_size_data_bits == 0, so pack_data/pack_sign never read it).*/
             if (band->gtli) {
+                const struct band_data_enc_cache *band_cache = band->cache_actual;
                 for (uint32_t line = 0; line < height_lines; ++line) {
+                    if (band_cache->lines[line].pack_size_data_bits == 0) {
+                        continue;
+                    }
                     quantization(band->lines_common[line].coeff_data_ptr_16bit,
                                  precinct->p_info->b_info[c][b].width,
                                  band->lines_common[line].gcli_data_ptr,

@@ -31,7 +31,6 @@ extern "C" {
 #endif
 
 void setup_encoder_rtcd_internal(CPU_FLAGS flags);
-void gc_precinct_stage_scalar_loop_ASM(uint32_t line_groups_num, uint16_t* coeff_data_ptr_16bit, uint8_t* gcli_data_ptr);
 
 RTCD_EXTERN void (*image_shift)(uint16_t* out_coeff_16bit, int32_t* in_coeff_32bit, uint32_t width, int32_t shift,
                                 int32_t offset);
@@ -80,6 +79,16 @@ RTCD_EXTERN void (*transform_vertical_loop_lf_hf_hf_line_x_input_16bit_msb)(uint
                                                                             const int32_t* in_hf_prev, const uint16_t* line_0,
                                                                             const uint16_t* line_1, const uint16_t* line_2,
                                                                             uint8_t shift, int32_t offset);
+RTCD_EXTERN void (*transform_vertical_loop_lf_hf_hf_line_x_rct_y_8bit)(uint32_t width, int32_t* out_lf, int32_t* out_hf,
+                                                                       const int32_t* in_hf_prev, const uint8_t* r0,
+                                                                       const uint8_t* g0, const uint8_t* b0, const uint8_t* r1,
+                                                                       const uint8_t* g1, const uint8_t* b1, const uint8_t* r2,
+                                                                       const uint8_t* g2, const uint8_t* b2, uint8_t shift,
+                                                                       int32_t offset);
+RTCD_EXTERN void (*transform_vertical_loop_lf_hf_hf_line_x_rct_diff_8bit)(uint32_t width, int32_t* out_lf, int32_t* out_hf,
+                                                                          const int32_t* in_hf_prev, const uint8_t* a0,
+                                                                          const uint8_t* g0, const uint8_t* a1, const uint8_t* g1,
+                                                                          const uint8_t* a2, const uint8_t* g2, uint8_t shift);
 RTCD_EXTERN void (*transform_vertical_loop_lf_hf_hf_line_last_even)(uint32_t width, int32_t* out_lf, int32_t* out_hf,
                                                                     const int32_t* in_hf_prev, const int32_t* line_0,
                                                                     const int32_t* line_1);
@@ -118,6 +127,9 @@ RTCD_EXTERN void (*pack_bitplane_count_significance)(bitstream_writer_t* bitstre
                                                      int8_t gtli, uint8_t* significance_data_max_ptr, int32_t group_size);
 RTCD_EXTERN void (*pack_bitplane_count_no_significance)(bitstream_writer_t* bitstream, uint8_t* bitplane, uint32_t width,
                                                         int8_t gtli);
+RTCD_EXTERN uint32_t (*pack_sign)(bitstream_writer_t* bitstream, uint16_t* buf_16bit, int32_t width, uint8_t* gclis,
+                                  int32_t group_size, uint8_t gtli);
+RTCD_EXTERN uint32_t (*count_nonzero_coeffs_deadzone)(const uint16_t* coeffs, uint32_t width, uint8_t gtli);
 
 #ifdef __cplusplus
 } // extern "C"

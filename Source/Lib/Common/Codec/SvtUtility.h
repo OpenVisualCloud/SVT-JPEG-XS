@@ -11,6 +11,9 @@
 #ifdef _WIN32
 #include <sys/timeb.h>
 #endif
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+#endif
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -31,12 +34,43 @@ void assert_err(uint32_t condition, char* err_msg);
  * every target - but BSF returns the same index for a non-zero mask. */
 static INLINE uint32_t svt_first_set_bit(uint64_t mask) {
     assert(mask != 0);
-#if defined(_MSC_VER)
+#if defined(__GNUC__) || defined(__clang__)
+    return (uint32_t)__builtin_ctzll(mask);
+#elif defined(_MSC_VER)
     unsigned long index;
     _BitScanForward64(&index, mask);
     return (uint32_t)index;
 #else
-    return (uint32_t)__builtin_ctzll(mask);
+    uint32_t index = 0;
+    while ((mask & 1ULL) == 0) {
+        mask >>= 1;
+        index++;
+    }
+    return index;
+#endif
+}
+
+/* Floor(log2(x)) for x > 0, and 0 for x == 0. Compiles to OR+BSR on x86-64
+ * (SSE2 baseline, no BMI/LZCNT required) and CLZ on AArch64. */
+static INLINE uint32_t svt_log2_32_fast(uint32_t x) {
+    x |= 1u;
+#if defined(__GNUC__) || defined(__clang__)
+    return (uint32_t)(31 - __builtin_clz(x));
+#elif defined(_MSC_VER)
+    unsigned long index;
+    _BitScanReverse(&index, (unsigned long)x);
+    return (uint32_t)index;
+#else
+    uint32_t log = 0;
+    for (int32_t i = 4; i >= 0; --i) {
+        const uint32_t shift = (1u << i);
+        const uint32_t n = x >> shift;
+        if (n != 0) {
+            x = n;
+            log += shift;
+        }
+    }
+    return log;
 #endif
 }
 

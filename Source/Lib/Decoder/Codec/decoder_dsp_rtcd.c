@@ -79,9 +79,6 @@
 /* Macros SET_* use local variable CPU_FLAGS flags and Bool
  * check_pointer_was_set */
 #define SET_ONLY_C(ptr, c)                                  SET_FUNCTIONS(ptr, c, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
-#define SET_SSE2(ptr, c, sse2)                              SET_FUNCTIONS(ptr, c, 0, 0, sse2, 0, 0, 0, 0, 0, 0, 0)
-#define SET_SSE2_AVX2(ptr, c, sse2, avx2)                   SET_FUNCTIONS(ptr, c, 0, 0, sse2, 0, 0, 0, 0, 0, avx2, 0)
-#define SET_SSE2_AVX512(ptr, c, sse2, avx512)               SET_FUNCTIONS(ptr, c, 0, 0, sse2, 0, 0, 0, 0, 0, 0, avx512)
 #define SET_SSSE3(ptr, c, ssse3)                            SET_FUNCTIONS(ptr, c, 0, 0, 0, 0, ssse3, 0, 0, 0, 0, 0)
 #define SET_SSSE3_AVX2(ptr, c, ssse3, avx2)                 SET_FUNCTIONS(ptr, c, 0, 0, 0, 0, ssse3, 0, 0, 0, avx2, 0)
 #define SET_SSE41(ptr, c, sse4_1)                           SET_FUNCTIONS(ptr, c, 0, 0, 0, 0, 0, sse4_1, 0, 0, 0, 0)
@@ -244,19 +241,27 @@ void setup_decoder_rtcd_internal(CPU_FLAGS flags) {
                     idwt_vertical_line_output_16bit_c,
                     idwt_vertical_line_output_16bit_avx2,
                     idwt_vertical_line_output_16bit_avx512);
-    /* Optional fused V2 vertical IDWT + inverse RCT + linear output scaling kernels.
-     * Left NULL on non-AVX2/AVX-512 targets; Decoder.c falls back to separate vertical IDWT
-     * followed by inverse_rct_output_{8,16}bit_line. */
+    /* Optional fused V2 IDWT + output kernels (vertical+RCT+output and horizontal+vertical[+RCT]+output).
+     * Left NULL on non-AVX2/AVX-512 targets; Decoder.c and DwtDecoder.c fall back to separate passes. */
     idwt_vertical_line_rct_output_8bit = NULL;
     idwt_vertical_line_rct_output_16bit = NULL;
+    idwt_horiz_lf32_hf16_vert_output_8bit = NULL;
+    idwt_horiz_lf32_hf16_vert_output_16bit = NULL;
+    idwt_horiz_lf32_hf16_vert_rct_output_8bit = NULL;
 #ifdef ARCH_X86_64
     if (flags & CPU_FLAGS_AVX512F) {
         idwt_vertical_line_rct_output_8bit = idwt_vertical_line_rct_output_8bit_avx512;
         idwt_vertical_line_rct_output_16bit = idwt_vertical_line_rct_output_16bit_avx512;
+        idwt_horiz_lf32_hf16_vert_output_8bit = idwt_horiz_lf32_hf16_vert_output_8bit_avx512;
+        idwt_horiz_lf32_hf16_vert_output_16bit = idwt_horiz_lf32_hf16_vert_output_16bit_avx512;
+        idwt_horiz_lf32_hf16_vert_rct_output_8bit = idwt_horiz_lf32_hf16_vert_rct_output_8bit_avx512;
     }
     else if (flags & CPU_FLAGS_AVX2) {
         idwt_vertical_line_rct_output_8bit = idwt_vertical_line_rct_output_8bit_avx2;
         idwt_vertical_line_rct_output_16bit = idwt_vertical_line_rct_output_16bit_avx2;
+        idwt_horiz_lf32_hf16_vert_output_8bit = idwt_horiz_lf32_hf16_vert_output_8bit_avx2;
+        idwt_horiz_lf32_hf16_vert_output_16bit = idwt_horiz_lf32_hf16_vert_output_16bit_avx2;
+        idwt_horiz_lf32_hf16_vert_rct_output_8bit = idwt_horiz_lf32_hf16_vert_rct_output_8bit_avx2;
     }
 #endif /* ARCH_X86_64 */
 }

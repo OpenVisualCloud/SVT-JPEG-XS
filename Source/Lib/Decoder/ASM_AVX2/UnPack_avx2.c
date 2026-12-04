@@ -367,25 +367,22 @@ SvtJxsErrorType_t unpack_data_dequant_inv_sign_avx2_bmi2(bitstream_reader_t* bit
 /* Four-group inverse bit-transpose using 256-bit VEX GFNI (exact AVX2 counterpart of
  * unpack_gfni_transpose8). Each 64-bit lane of `all` holds 16 nibbles (plane 0..14 in nibbles
  * 0..14 and sign bits in nibble 15), where nibble p contains {c0[p], c1[p], c2[p], c3[p]}.
- * We mask to high/low nibbles first so 16-bit shifts by 4 cannot bleed across adjacent bytes,
- * then shuffle into 8-byte affine matrices M[k] = {plane(7-k), plane(15-k)} so a single 256-bit
+ * We shuffle first so each byte pair holds the target planes, then shift and mask per
+ * 16-bit word into 8-byte affine matrices M[k] = {plane(7-k), plane(15-k)} so a single 256-bit
  * VGF2P8AFFINEQB with unit rows 0x0110022004400880 produces all 16 uint16_t coefficients directly. */
 TARGET_GFNI_BMI2 UNPACK_BMI2_INLINE __m256i unpack_gfni_transpose4_avx2(__m256i all) {
-    const __m256i high_nibs = _mm256_set1_epi8((char)0xF0);
-    const __m256i low_nibs = _mm256_set1_epi8(0x0F);
-    const __m256i shuf_hi_even = _mm256_broadcastsi128_si256(_mm_setr_epi8(3, -1, 2, -1, 1, -1, 0, -1, 11, -1, 10, -1, 9, -1, 8, -1));
-    const __m256i shuf_hi_odd = _mm256_broadcastsi128_si256(_mm_setr_epi8(-1, 3, -1, 2, -1, 1, -1, 0, -1, 11, -1, 10, -1, 9, -1, 8));
-    const __m256i shuf_lo_even = _mm256_broadcastsi128_si256(_mm_setr_epi8(7, -1, 6, -1, 5, -1, 4, -1, 15, -1, 14, -1, 13, -1, 12, -1));
-    const __m256i shuf_lo_odd = _mm256_broadcastsi128_si256(_mm_setr_epi8(-1, 7, -1, 6, -1, 5, -1, 4, -1, 15, -1, 14, -1, 13, -1, 12));
+    const __m256i shuf_hi = _mm256_broadcastsi128_si256(_mm_setr_epi8(3, 3, 2, 2, 1, 1, 0, 0, 11, 11, 10, 10, 9, 9, 8, 8));
+    const __m256i shuf_lo = _mm256_broadcastsi128_si256(_mm_setr_epi8(7, 7, 6, 6, 5, 5, 4, 4, 15, 15, 14, 14, 13, 13, 12, 12));
+    const __m256i mask_00F0 = _mm256_set1_epi16(0x00F0);
+    const __m256i mask_F000 = _mm256_set1_epi16((short)0xF000);
+    const __m256i mask_000F = _mm256_set1_epi16(0x000F);
+    const __m256i mask_0F00 = _mm256_set1_epi16(0x0F00);
     const __m256i unpack_unit = _mm256_set1_epi64x((long long)0x0110022004400880ULL);
 
-    const __m256i all_hi = _mm256_and_si256(all, high_nibs);
-    const __m256i all_lo = _mm256_and_si256(all, low_nibs);
-    const __m256i sw_hi = _mm256_slli_epi16(all_lo, 4);
-    const __m256i sw_lo = _mm256_srli_epi16(all_hi, 4);
-
-    const __m256i hi_m = _mm256_or_si256(_mm256_shuffle_epi8(all_hi, shuf_hi_even), _mm256_shuffle_epi8(sw_hi, shuf_hi_odd));
-    const __m256i lo_m = _mm256_or_si256(_mm256_shuffle_epi8(sw_lo, shuf_lo_even), _mm256_shuffle_epi8(all_lo, shuf_lo_odd));
+    const __m256i h = _mm256_shuffle_epi8(all, shuf_hi);
+    const __m256i l = _mm256_shuffle_epi8(all, shuf_lo);
+    const __m256i hi_m = _mm256_or_si256(_mm256_and_si256(h, mask_00F0), _mm256_and_si256(_mm256_slli_epi16(h, 4), mask_F000));
+    const __m256i lo_m = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(l, 4), mask_000F), _mm256_and_si256(l, mask_0F00));
     return _mm256_gf2p8affine_epi64_epi8(unpack_unit, _mm256_or_si256(hi_m, lo_m), 0);
 }
 
