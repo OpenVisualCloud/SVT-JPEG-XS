@@ -36,6 +36,15 @@ void transform_vertical_loop_lf_hf_hf_line_x_input_16bit_msb_avx2(uint32_t width
                                                                   const int32_t* in_hf_prev, const uint16_t* line_0,
                                                                   const uint16_t* line_1, const uint16_t* line_2, uint8_t shift,
                                                                   int32_t offset);
+void transform_vertical_loop_lf_hf_hf_line_x_rct_y_8bit_avx2(uint32_t width, int32_t* out_lf, int32_t* out_hf,
+                                                             const int32_t* in_hf_prev, const uint8_t* r0, const uint8_t* g0,
+                                                             const uint8_t* b0, const uint8_t* r1, const uint8_t* g1,
+                                                             const uint8_t* b1, const uint8_t* r2, const uint8_t* g2,
+                                                             const uint8_t* b2, uint8_t shift, int32_t offset);
+void transform_vertical_loop_lf_hf_hf_line_x_rct_diff_8bit_avx2(uint32_t width, int32_t* out_lf, int32_t* out_hf,
+                                                                const int32_t* in_hf_prev, const uint8_t* a0, const uint8_t* g0,
+                                                                const uint8_t* a1, const uint8_t* g1, const uint8_t* a2,
+                                                                const uint8_t* g2, uint8_t shift);
 void transform_vertical_loop_lf_hf_hf_line_last_even_avx2(uint32_t width, int32_t* out_lf, int32_t* out_hf,
                                                           const int32_t* in_hf_prev, const int32_t* line_0,
                                                           const int32_t* line_1);

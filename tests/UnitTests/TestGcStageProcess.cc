@@ -30,8 +30,6 @@ void test_gc_stage_scalar(void (*test_fn)(uint8_t* gcli_data_ptr, uint16_t* coef
     setup_common_rtcd_internal(CPU_FLAGS_ALL);
     setup_encoder_rtcd_internal(CPU_FLAGS_ALL);
 
-    svt_log2_32 = log2_32_c; //Set ASM pointer
-    gc_precinct_stage_scalar_loop = gc_precinct_stage_scalar_loop_ASM;
     uint32_t group_size = 4;
 
     //Input
@@ -100,7 +98,6 @@ TEST(GcStage, gc_stage_scalar_loop_neon) {
     uint8_t gcli_ref[max_groups];
     uint8_t gcli_mod[max_groups];
 
-    svt_log2_32 = log2_32_c;
     for (uint32_t groups = 0; groups <= max_groups; groups++) {
         for (uint32_t i = 0; i < max_groups * GROUP_SIZE; i++) {
             /* a mix of zeroes, small values and values carrying a sign */

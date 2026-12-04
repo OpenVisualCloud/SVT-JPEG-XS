@@ -62,8 +62,8 @@ set(SVT_JXS_SIMD_TARGETS_COMMON "")
 set(SVT_JXS_SIMD_TARGETS_ENCODER "")
 set(SVT_JXS_SIMD_TARGETS_DECODER "")
 if(ARCH_X86_64)
-    set(SVT_JXS_SIMD_TARGETS_COMMON COMMON_ASM_SSE2 COMMON_ASM_AVX2 COMMON_ASM_AVX512)
-    set(SVT_JXS_SIMD_TARGETS_ENCODER ENCODER_ASM_SSE2 ENCODER_ASM_SSE4_1 ENCODER_ASM_AVX2 ENCODER_ASM_AVX512)
+    set(SVT_JXS_SIMD_TARGETS_COMMON COMMON_ASM_AVX2 COMMON_ASM_AVX512)
+    set(SVT_JXS_SIMD_TARGETS_ENCODER ENCODER_ASM_SSE4_1 ENCODER_ASM_AVX2 ENCODER_ASM_AVX512)
     set(SVT_JXS_SIMD_TARGETS_DECODER DECODER_ASM_SSE4_1 DECODER_ASM_AVX2 DECODER_ASM_AVX512)
 elseif(ARCH_AARCH64)
     set(SVT_JXS_SIMD_TARGETS_ENCODER ENCODER_ASM_NEON)
@@ -78,27 +78,6 @@ foreach(simd_part COMMON ENCODER DECODER)
 endforeach()
 
 if(ARCH_X86_64)
-    # Unless CMAKE_ASM_NASM_COMPILER or the ASM_NASM environment variable picks one, CMake looks
-    # for nasm first and falls back to yasm. NASM is preferred because it can mark the assembly
-    # objects as CET-compatible (.note.gnu.property, see x64inc.asm); yasm cannot, so a yasm
-    # build links a library without the CET marking.
-    include(CheckLanguage)
-    check_language(ASM_NASM)
-    if(CMAKE_ASM_NASM_COMPILER)
-        # stderr too: yasm does not know -v and only names itself in the warning about it
-        execute_process(COMMAND ${CMAKE_ASM_NASM_COMPILER} -v
-            OUTPUT_VARIABLE ASM_NASM_VERSION_OUTPUT
-            ERROR_VARIABLE ASM_NASM_VERSION_OUTPUT
-            OUTPUT_STRIP_TRAILING_WHITESPACE)
-        if(ASM_NASM_VERSION_OUTPUT MATCHES "NASM version ([0-9.]+)")
-            if(CMAKE_MATCH_1 VERSION_LESS "2.14")
-                message(FATAL_ERROR "Found nasm is too old (requires at least 2.14, found ${CMAKE_MATCH_1})!")
-            endif()
-        elseif(ASM_NASM_VERSION_OUTPUT MATCHES "yasm" AND UNIX AND NOT APPLE)
-            message(STATUS "Assembler is yasm: the library will not be marked as CET-compatible")
-        endif()
-    endif()
-    enable_language(ASM_NASM)
     add_definitions(-DARCH_X86_64=1)
 elseif(ARCH_AARCH64)
     add_definitions(-DARCH_AARCH64=1)
@@ -203,14 +182,6 @@ if(JPEGXS_INTERNAL_PGO_USE)
 elseif(JPEGXS_INTERNAL_PGO_GENERATE)
     set(PGO_COMPILER_FLAGS "-fprofile-generate=${JPEGXS_PGO_DIR}")
     set(PGO_LINKER_FLAGS "-fprofile-generate=${JPEGXS_PGO_DIR}")
-endif()
-
-if(ARCH_X86_64)
-    if(WIN32)
-        set(CMAKE_ASM_NASM_FLAGS "${CMAKE_ASM_NASM_FLAGS} -DWIN64")
-    else()
-        set(CMAKE_ASM_NASM_FLAGS "${CMAKE_ASM_NASM_FLAGS} -DUNIX64")
-    endif()
 endif()
 
 if(UNIX AND NOT APPLE)
@@ -355,63 +326,7 @@ if(NOT SANITIZER)
     add_compile_options("$<$<NOT:$<CONFIG:Debug>>:-U_FORTIFY_SOURCE;-D_FORTIFY_SOURCE=3>")
 endif()
 
-if(CMAKE_ASM_NASM_OBJECT_FORMAT MATCHES "win")
-    set(CMAKE_ASM_NASM_FLAGS_DEBUG "${CMAKE_ASM_NASM_FLAGS_DEBUG} -gcv8")
-elseif(CMAKE_ASM_NASM_COMPILER MATCHES "nasm")
-    set(CMAKE_ASM_NASM_FLAGS_DEBUG "${CMAKE_ASM_NASM_FLAGS_DEBUG} -gdwarf")
-elseif(CMAKE_ASM_NASM_COMPILER MATCHES "yasm")
-    if(CMAKE_ASM_NASM_OBJECT_FORMAT MATCHES "macho")
-        set(CMAKE_ASM_NASM_FLAGS_DEBUG "${CMAKE_ASM_NASM_FLAGS_DEBUG} -gnull")
-    else()
-        set(CMAKE_ASM_NASM_FLAGS_DEBUG "${CMAKE_ASM_NASM_FLAGS_DEBUG} -gdwarf2")
-    endif()
-endif()
-
 include(CheckSymbolExists)
-
-# ASM compiler macro
-macro(ASM_COMPILE_TO_TARGET target)
-    if(CMAKE_GENERATOR STREQUAL "Xcode")
-        if(CMAKE_BUILD_TYPE MATCHES Release)
-            set(ASM_FLAGS "${CMAKE_ASM_NASM_FLAGS_RELEASE}")
-        elseif(CMAKE_BUILD_TYPE MATCHES Debug)
-            set(ASM_FLAGS "${CMAKE_ASM_NASM_FLAGS_DEBUG}")
-        elseif(CMAKE_BUILD_TYPE MATCHES MinSizeRel)
-            set(ASM_FLAGS "${CMAKE_ASM_NASM_FLAGS_MINSIZEREL}")
-        elseif(CMAKE_BUILD_TYPE MATCHES RelWithDebInfo)
-            set(ASM_FLAGS "${CMAKE_ASM_NASM_FLAGS_RELWITHDEBINFO}")
-        endif()
-
-        get_property(inc_dirs DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} PROPERTY INCLUDE_DIRECTORIES)
-        foreach(inc_dir ${inc_dirs})
-            set(ASM_FLAGS "${ASM_FLAGS} -I${inc_dir}")
-        endforeach()
-
-        string(REGEX REPLACE " " ";" ASM_FLAGS "${ASM_FLAGS} ${CMAKE_ASM_NASM_FLAGS}")
-
-        foreach(asm_file ${ARGN})
-            get_filename_component(filename "${asm_file}" NAME_WE)
-            set(SIMD_OBJ "${CMAKE_CURRENT_BINARY_DIR}/${filename}${CMAKE_C_OUTPUT_EXTENSION}")
-            message(STATUS "Pregenerating ASM_NASM file ${filename}${CMAKE_C_OUTPUT_EXTENSION}")
-            execute_process(COMMAND ${CMAKE_ASM_NASM_COMPILER}
-                    -f${CMAKE_ASM_NASM_OBJECT_FORMAT}
-                    -I${CMAKE_CURRENT_SOURCE_DIR}
-                    -o${SIMD_OBJ}
-                    ${ASM_FLAGS}
-                    ${CMAKE_CURRENT_SOURCE_DIR}/${asm_file}
-                    WORKING_DIRECTORY ${CMAKE_CURRENT_LIST_DIR})
-            list(APPEND SIMD_OBJS "${SIMD_OBJ}")
-        endforeach()
-        #target_sources(${target} PUBLIC ${SIMD_OBJS})
-        target_sources(common_lib INTERFACE ${SIMD_OBJS})
-    else()
-        # For every other generator
-        foreach(asm_file ${ARGN})
-            get_filename_component(filename "${asm_file}" ABSOLUTE)
-            target_sources(${target} PUBLIC ${filename})
-        endforeach()
-    endif()
-endmacro()
 
 # Find out if we have threading available
 set(CMAKE_THREAD_PREFER_PTHREADS ON)

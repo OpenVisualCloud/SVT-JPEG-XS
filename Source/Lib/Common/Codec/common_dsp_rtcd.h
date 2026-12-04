@@ -42,10 +42,6 @@ RTCD_EXTERN void (*convert_packed_to_planar_v210)(const void* in_v210, void* out
 RTCD_EXTERN void (*convert_planar_to_packed_v210)(const uint16_t* in_y, const uint16_t* in_cb, const uint16_t* in_cr,
                                                   void* out_v210, uint32_t width);
 
-#ifdef ARCH_X86_64
-uint32_t Log2_32_ASM(uint32_t x);
-#endif
-
 #ifdef __cplusplus
 } // extern "C"
 #endif

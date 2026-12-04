@@ -61,7 +61,7 @@ jobs:
     - name: 'Verify host toolchain'
       run: |
         missing=()
-        for t in cmake nasm make gcc g++ pkg-config ninja valgrind numactl flex bison clang; do
+        for t in cmake make gcc g++ pkg-config ninja valgrind numactl flex bison clang; do
           command -v "$t" >/dev/null 2>&1 || missing+=("$t")
         done
         if ((${#missing[@]})); then
@@ -105,7 +105,7 @@ jobs:
     - name: 'Verify host toolchain'
       run: |
         missing=()
-        for t in cmake nasm make gcc g++ pkg-config ninja valgrind numactl flex bison clang; do
+        for t in cmake make gcc g++ pkg-config ninja valgrind numactl flex bison clang; do
           command -v "$t" >/dev/null 2>&1 || missing+=("$t")
         done
         if ((${#missing[@]})); then
@@ -141,7 +141,7 @@ jobs:
     - name: 'Verify host toolchain'
       run: |
         missing=()
-        for t in cmake nasm make gcc g++ pkg-config ninja valgrind numactl flex bison clang; do
+        for t in cmake make gcc g++ pkg-config ninja valgrind numactl flex bison clang; do
           command -v "$t" >/dev/null 2>&1 || missing+=("$t")
         done
         if ((${#missing[@]})); then
@@ -183,7 +183,7 @@ jobs:
     - name: 'Verify host toolchain'
       run: |
         missing=()
-        for t in cmake nasm make gcc g++ pkg-config ninja valgrind numactl flex bison clang; do
+        for t in cmake make gcc g++ pkg-config ninja valgrind numactl flex bison clang; do
           command -v "$t" >/dev/null 2>&1 || missing+=("$t")
         done
         if ((${#missing[@]})); then
@@ -218,7 +218,7 @@ jobs:
     - name: 'Verify host toolchain'
       run: |
         missing=()
-        for t in cmake nasm make gcc g++ pkg-config ninja valgrind numactl flex bison clang; do
+        for t in cmake make gcc g++ pkg-config ninja valgrind numactl flex bison clang; do
           command -v "$t" >/dev/null 2>&1 || missing+=("$t")
         done
         if ((${#missing[@]})); then
@@ -299,7 +299,7 @@ jobs:
       - name: 'Verify host toolchain'
         run: |
           missing=()
-          for t in cmake nasm make gcc g++ pkg-config ninja valgrind numactl flex bison clang; do
+          for t in cmake make gcc g++ pkg-config ninja valgrind numactl flex bison clang; do
             command -v "$t" >/dev/null 2>&1 || missing+=("$t")
           done
           if ((${#missing[@]})); then
@@ -383,7 +383,7 @@ jobs:
       - name: 'Verify host toolchain'
         run: |
           missing=()
-          for t in cmake nasm make gcc g++ pkg-config ninja valgrind numactl flex bison clang; do
+          for t in cmake make gcc g++ pkg-config ninja valgrind numactl flex bison clang; do
             command -v "$t" >/dev/null 2>&1 || missing+=("$t")
           done
           if ((${#missing[@]})); then
@@ -456,8 +456,6 @@ jobs:
     if: ${{ needs.changes.outputs.changed == 'true' }}
     runs-on: 'windows-2022'
     timeout-minutes: 120
-    env:
-      NASM_PATH: C:\Nasm
     steps:
     - name: 'Harden Runner'
       uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
@@ -475,8 +473,6 @@ jobs:
     - name: 'Build'
       working-directory: Build/windows
       shell: cmd
-      env:
-        ASM_NASM: ${{ env.NASM_PATH }}\nasm.exe
       run: |
         call .\build.bat 2022 release test
         call .\build.bat 2022 debug  test

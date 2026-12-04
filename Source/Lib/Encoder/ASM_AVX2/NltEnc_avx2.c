@@ -18,34 +18,75 @@ void image_shift_avx2(uint16_t* out_coeff_16bit, int32_t* in_coeff_32bit, uint32
     const uint32_t simd_batch = width / 16;
     uint32_t remaining = width % 16;
 
-    for (uint32_t i = 0; i < simd_batch; i++) {
-        __m256i data1 = _mm256_loadu_si256((__m256i*)(in_ptr_line));
-        __m256i sign1 = _mm256_and_si256(data1, sign_mask_epi32);
-        sign1 = _mm256_srli_epi32(sign1, 16);
+    if (shift == 8) {
+        for (uint32_t i = 0; i < simd_batch; i++) {
+            __m256i data1 = _mm256_loadu_si256((__m256i*)(in_ptr_line));
+            __m256i sign1 = _mm256_srli_epi32(_mm256_and_si256(data1, sign_mask_epi32), 16);
 
-        __m256i data2 = _mm256_loadu_si256((__m256i*)(in_ptr_line + 8));
-        __m256i sign2 = _mm256_and_si256(data2, sign_mask_epi32);
-        sign2 = _mm256_srli_epi32(sign2, 16);
+            __m256i data2 = _mm256_loadu_si256((__m256i*)(in_ptr_line + 8));
+            __m256i sign2 = _mm256_srli_epi32(_mm256_and_si256(data2, sign_mask_epi32), 16);
 
-        data1 = _mm256_abs_epi32(data1);
-        data1 = _mm256_add_epi32(data1, offset_avx2);
-        data1 = _mm256_srli_epi32(data1, shift);
-        sign1 = _mm256_and_si256(sign1, _mm256_cmpgt_epi32(data1, zero));
-        data1 = _mm256_or_si256(data1, sign1);
+            data1 = _mm256_srli_epi32(_mm256_add_epi32(_mm256_abs_epi32(data1), offset_avx2), 8);
+            sign1 = _mm256_and_si256(sign1, _mm256_cmpgt_epi32(data1, zero));
+            data1 = _mm256_or_si256(data1, sign1);
 
-        data2 = _mm256_abs_epi32(data2);
-        data2 = _mm256_add_epi32(data2, offset_avx2);
-        data2 = _mm256_srli_epi32(data2, shift);
-        sign2 = _mm256_and_si256(sign2, _mm256_cmpgt_epi32(data2, zero));
-        data2 = _mm256_or_si256(data2, sign2);
+            data2 = _mm256_srli_epi32(_mm256_add_epi32(_mm256_abs_epi32(data2), offset_avx2), 8);
+            sign2 = _mm256_and_si256(sign2, _mm256_cmpgt_epi32(data2, zero));
+            data2 = _mm256_or_si256(data2, sign2);
 
-        data1 = _mm256_packus_epi32(data1, data2);
-        data1 = _mm256_permute4x64_epi64(data1, 0xd8);
+            data1 = _mm256_packus_epi32(data1, data2);
+            data1 = _mm256_permute4x64_epi64(data1, 0xd8);
 
-        _mm256_storeu_si256((__m256i*)out_ptr_line, data1);
+            _mm256_storeu_si256((__m256i*)out_ptr_line, data1);
 
-        in_ptr_line += 16;
-        out_ptr_line += 16;
+            in_ptr_line += 16;
+            out_ptr_line += 16;
+        }
+    }
+    else if (shift == 0 && offset == 0) {
+        for (uint32_t i = 0; i < simd_batch; i++) {
+            __m256i data1 = _mm256_loadu_si256((__m256i*)(in_ptr_line));
+            __m256i sign1 = _mm256_srli_epi32(_mm256_and_si256(data1, sign_mask_epi32), 16);
+
+            __m256i data2 = _mm256_loadu_si256((__m256i*)(in_ptr_line + 8));
+            __m256i sign2 = _mm256_srli_epi32(_mm256_and_si256(data2, sign_mask_epi32), 16);
+
+            data1 = _mm256_or_si256(_mm256_abs_epi32(data1), sign1);
+            data2 = _mm256_or_si256(_mm256_abs_epi32(data2), sign2);
+
+            data1 = _mm256_packus_epi32(data1, data2);
+            data1 = _mm256_permute4x64_epi64(data1, 0xd8);
+
+            _mm256_storeu_si256((__m256i*)out_ptr_line, data1);
+
+            in_ptr_line += 16;
+            out_ptr_line += 16;
+        }
+    }
+    else {
+        for (uint32_t i = 0; i < simd_batch; i++) {
+            __m256i data1 = _mm256_loadu_si256((__m256i*)(in_ptr_line));
+            __m256i sign1 = _mm256_srli_epi32(_mm256_and_si256(data1, sign_mask_epi32), 16);
+
+            __m256i data2 = _mm256_loadu_si256((__m256i*)(in_ptr_line + 8));
+            __m256i sign2 = _mm256_srli_epi32(_mm256_and_si256(data2, sign_mask_epi32), 16);
+
+            data1 = _mm256_srli_epi32(_mm256_add_epi32(_mm256_abs_epi32(data1), offset_avx2), shift);
+            sign1 = _mm256_and_si256(sign1, _mm256_cmpgt_epi32(data1, zero));
+            data1 = _mm256_or_si256(data1, sign1);
+
+            data2 = _mm256_srli_epi32(_mm256_add_epi32(_mm256_abs_epi32(data2), offset_avx2), shift);
+            sign2 = _mm256_and_si256(sign2, _mm256_cmpgt_epi32(data2, zero));
+            data2 = _mm256_or_si256(data2, sign2);
+
+            data1 = _mm256_packus_epi32(data1, data2);
+            data1 = _mm256_permute4x64_epi64(data1, 0xd8);
+
+            _mm256_storeu_si256((__m256i*)out_ptr_line, data1);
+
+            in_ptr_line += 16;
+            out_ptr_line += 16;
+        }
     }
 
     if (remaining >= 8) {

@@ -384,20 +384,25 @@ static void pack_data_c(bitstream_writer_t* bitstream, uint16_t* buf_16bit, uint
     }
 }
 
-static uint32_t pack_sign_c(bitstream_writer_t* bitstream, uint16_t* buf_16bit, int32_t width, uint8_t* gclis, int32_t group_size,
-                            uint8_t gtli) {
+uint32_t pack_sign_c(bitstream_writer_t* bitstream, uint16_t* buf_16bit, int32_t width, uint8_t* gclis, int32_t group_size,
+                     uint8_t gtli) {
     UNUSED(group_size);
     assert(group_size == GROUP_SIZE);
-    const uint32_t groups = DIV_ROUND_DOWN(width, GROUP_SIZE);
-    const uint32_t leftover = width % GROUP_SIZE;
+    if (width <= 0) {
+        return 0;
+    }
+    const uint32_t groups = DIV_ROUND_DOWN((uint32_t)width, GROUP_SIZE);
+    const uint32_t leftover = (uint32_t)width % GROUP_SIZE;
     uint32_t bits = 0;
     uint32_t group = 0;
+    bit_writer_t writer;
+    bitw_init(&writer, bitstream);
     for (; group < groups; group++) {
         if (gclis[group] > gtli) {
             for (int32_t i = 0; i < GROUP_SIZE; i++) {
                 assert(buf_16bit[i] != BITSTREAM_MASK_SIGN); //-0 never should happens
                 if (buf_16bit[i]) {
-                    write_1_bit(bitstream, (uint8_t)(buf_16bit[i] >> BITSTREAM_BIT_POSITION_SIGN));
+                    bitw_put(&writer, (uint64_t)(buf_16bit[i] >> BITSTREAM_BIT_POSITION_SIGN), 1);
                     bits++;
                 }
             }
@@ -410,12 +415,13 @@ static uint32_t pack_sign_c(bitstream_writer_t* bitstream, uint16_t* buf_16bit, 
             for (uint32_t i = 0; i < leftover; i++) {
                 assert(buf_16bit[i] != BITSTREAM_MASK_SIGN); //-0 never should happens
                 if (buf_16bit[i]) {
-                    write_1_bit(bitstream, (uint8_t)(buf_16bit[i] >> BITSTREAM_BIT_POSITION_SIGN));
+                    bitw_put(&writer, (uint64_t)(buf_16bit[i] >> BITSTREAM_BIT_POSITION_SIGN), 1);
                     bits++;
                 }
             }
         }
     }
+    bitw_finish(&writer, bitstream);
     return bits;
 }
 
@@ -643,21 +649,27 @@ SvtJxsErrorType_t pack_precinct(bitstream_writer_t* bitstream, pi_t* pi, precinc
         /*************Data sub-packet BEGIN****************************/
         int bits_pos_last = bitstream_writer_get_used_bits(bitstream);
 
-        for (uint32_t band_idx = pi->packets[packet_idx].band_start; band_idx < pi->packets[packet_idx].band_stop; band_idx++) {
-            assert(pi->global_band_info[band_idx].band_id != BAND_NOT_EXIST);
-            const uint32_t b = pi->global_band_info[band_idx].band_id;
-            const uint32_t c = pi->global_band_info[band_idx].comp_id;
-            const uint32_t line_idx = pi->packets[packet_idx].line_idx;
-            uint32_t height_lines = precinct->p_info->b_info[c][b].height;
-            if (line_idx < height_lines) {
-                struct band_data_enc* band = &(precinct->bands[c][b]);
-                pack_data_c(bitstream,
-                            band->lines_common[line_idx].coeff_data_ptr_16bit,
-                            precinct->p_info->b_info[c][b].width,
-                            band->lines_common[line_idx].gcli_data_ptr,
-                            pi->coeff_group_size,
-                            band->gtli,
-                            sign_flag);
+        if (precinct->packet_size_data_bytes[packet_idx]) {
+            for (uint32_t band_idx = pi->packets[packet_idx].band_start; band_idx < pi->packets[packet_idx].band_stop;
+                 band_idx++) {
+                assert(pi->global_band_info[band_idx].band_id != BAND_NOT_EXIST);
+                const uint32_t b = pi->global_band_info[band_idx].band_id;
+                const uint32_t c = pi->global_band_info[band_idx].comp_id;
+                const uint32_t line_idx = pi->packets[packet_idx].line_idx;
+                uint32_t height_lines = precinct->p_info->b_info[c][b].height;
+                if (line_idx < height_lines) {
+                    struct band_data_enc* band = &(precinct->bands[c][b]);
+                    if (band->cache_actual->lines[line_idx].pack_size_data_bits == 0) {
+                        continue;
+                    }
+                    pack_data_c(bitstream,
+                                band->lines_common[line_idx].coeff_data_ptr_16bit,
+                                precinct->p_info->b_info[c][b].width,
+                                band->lines_common[line_idx].gcli_data_ptr,
+                                pi->coeff_group_size,
+                                band->gtli,
+                                sign_flag);
+                }
             }
         }
         align_bitstream_writer_to_next_byte(bitstream);
@@ -678,21 +690,23 @@ SvtJxsErrorType_t pack_precinct(bitstream_writer_t* bitstream, pi_t* pi, precinc
         if (sign_flag) {
             uint32_t packet_signs_size_bits = 0;
             int bits_pos_last = bitstream_writer_get_used_bits(bitstream);
-            for (uint32_t band_idx = pi->packets[packet_idx].band_start; band_idx < pi->packets[packet_idx].band_stop;
-                 band_idx++) {
-                assert(pi->global_band_info[band_idx].band_id != BAND_NOT_EXIST);
-                const uint32_t b = pi->global_band_info[band_idx].band_id;
-                const uint32_t c = pi->global_band_info[band_idx].comp_id;
-                const uint32_t line_idx = pi->packets[packet_idx].line_idx;
-                struct band_data_enc* band = &(precinct->bands[c][b]);
-                uint32_t height_lines = precinct->p_info->b_info[c][b].height;
-                if (line_idx < height_lines) {
-                    packet_signs_size_bits += pack_sign_c(bitstream,
-                                                          band->lines_common[line_idx].coeff_data_ptr_16bit,
-                                                          precinct->p_info->b_info[c][b].width,
-                                                          band->lines_common[line_idx].gcli_data_ptr,
-                                                          pi->coeff_group_size,
-                                                          band->gtli);
+            if (precinct->packet_size_signs_handling_bytes[packet_idx]) {
+                for (uint32_t band_idx = pi->packets[packet_idx].band_start; band_idx < pi->packets[packet_idx].band_stop;
+                     band_idx++) {
+                    assert(pi->global_band_info[band_idx].band_id != BAND_NOT_EXIST);
+                    const uint32_t b = pi->global_band_info[band_idx].band_id;
+                    const uint32_t c = pi->global_band_info[band_idx].comp_id;
+                    const uint32_t line_idx = pi->packets[packet_idx].line_idx;
+                    struct band_data_enc* band = &(precinct->bands[c][b]);
+                    uint32_t height_lines = precinct->p_info->b_info[c][b].height;
+                    if (line_idx < height_lines && band->cache_actual->lines[line_idx].pack_size_data_bits != 0) {
+                        packet_signs_size_bits += pack_sign(bitstream,
+                                                            band->lines_common[line_idx].coeff_data_ptr_16bit,
+                                                            precinct->p_info->b_info[c][b].width,
+                                                            band->lines_common[line_idx].gcli_data_ptr,
+                                                            pi->coeff_group_size,
+                                                            band->gtli);
+                    }
                 }
             }
             align_bitstream_writer_to_next_byte(bitstream);

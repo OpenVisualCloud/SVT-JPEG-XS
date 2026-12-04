@@ -53,6 +53,21 @@ void gc_lossless_stats_gtli0_c(const uint8_t *data, uint32_t width, uint32_t *ou
     *out_zero = (uint16_t)zeros;
 }
 
+uint32_t count_nonzero_coeffs_deadzone_c(const uint16_t *coeffs, uint32_t width, uint8_t gtli) {
+    if (gtli >= TRUNCATION_MAX) {
+        return 0;
+    }
+    const uint16_t thresh = (uint16_t)(1u << gtli);
+    uint32_t sum = 0;
+    for (uint32_t i = 0; i < width; ++i) {
+        assert(coeffs[i] != BITSTREAM_MASK_SIGN);
+        if ((coeffs[i] & ~BITSTREAM_MASK_SIGN) >= thresh) {
+            sum++;
+        }
+    }
+    return sum;
+}
+
 void rc_lut_derive_c(uint16_t *gc_hist, uint32_t *no_sign_tbl, uint32_t *sign_tbl, uint16_t *sig_hist) {
     no_sign_tbl[15] = 0;
     if (sign_tbl) {
@@ -141,7 +156,7 @@ static void rate_control_lut_fill(svt_jpeg_xs_encoder_common_t *enc_common,
                         uint16_t *coeff_16bit = precinct->bands[c][b].lines_common[line].coeff_data_ptr_16bit;
                         uint16_t *coeff_lookup_table = cache_line->coeff_lookup_table;
                         for (uint32_t i = 0; i < coeff_width; ++i) {
-                            uint32_t log = svt_log2_32((coeff_16bit[i] & ~BITSTREAM_MASK_SIGN) << 1);
+                            uint32_t log = svt_log2_32_fast((coeff_16bit[i] & ~BITSTREAM_MASK_SIGN) << 1);
                             coeff_lookup_table[log]++;
                         }
                     }
@@ -193,7 +208,7 @@ static void rate_control_lut_fill(svt_jpeg_xs_encoder_common_t *enc_common,
                         uint16_t *coeff_lookup_table = cache_line->coeff_lookup_table;
                         assert(coeff_width <= UINT16_MAX);
                         for (uint32_t i = 0; i < coeff_width; ++i) {
-                            uint32_t log = svt_log2_32((coeff_16bit[i] & ~BITSTREAM_MASK_SIGN) << 1); //MSB
+                            uint32_t log = svt_log2_32_fast((coeff_16bit[i] & ~BITSTREAM_MASK_SIGN) << 1); //MSB
                             assert(log <= TRUNCATION_MAX);
                             coeff_lookup_table[log]++;
                         }
@@ -434,55 +449,37 @@ void rate_control_calc_vpred_cost_sigf_nosigf_c(uint32_t significance_width, uin
 static uint32_t rate_control_sign_coding_get_sum_nonzero_coeff_c(rc_cache_band_line_t *cache_line, precinct_enc_t *precinct,
                                                                  svt_jpeg_xs_encoder_common_t *enc_common, uint32_t c, uint32_t b,
                                                                  uint32_t line_idx) {
-#if !SIGN_NOZERO_COEFF_LUT
+#if !SIGN_NOZERO_COEFF_LUT && !LUT_GC_SERIAL_SUMMATION
     UNUSED(cache_line);
 #endif
     const uint32_t width = precinct->p_info->b_info[c][b].width;
     uint8_t gtli = precinct->bands[c][b].gtli;
-    uint8_t *gclis = precinct->bands[c][b].lines_common[line_idx].gcli_data_ptr;
     uint16_t *coeff_16bit = precinct->bands[c][b].lines_common[line_idx].coeff_data_ptr_16bit;
-    uint32_t sum_nonzero_coeff = 0;
-    uint32_t group = 0;
-    const uint32_t groups = DIV_ROUND_DOWN(width, GROUP_SIZE);
-    const uint32_t leftover = width % GROUP_SIZE;
 
     if (enc_common->picture_header_dynamic.hdr_Qpih == QUANT_TYPE_DEADZONE) {
 #if SIGN_NOZERO_COEFF_LUT
         rc_cache_band_line_t *cache_line = &precinct->bands[c][b].lines_common[line_idx].rc_cache_line;
         uint16_t *coeff_lookup_table_local = cache_line->coeff_lookup_table;
+        uint32_t sum_nonzero_coeff = 0;
         for (uint8_t i = gtli + 1; i < TRUNCATION_MAX + 1; ++i) {
             sum_nonzero_coeff += coeff_lookup_table_local[i];
         }
+        return sum_nonzero_coeff;
 #else /*SIGN_NOZERO_COEFF_LUT*/
-        for (; group < groups; group++) {
-            if (gclis[group] > gtli) {
-                for (uint32_t i = 0; i < GROUP_SIZE; ++i) {
-                    assert(coeff_16bit[i] != BITSTREAM_MASK_SIGN); //-0 never should happens
-                    //Deadzone
-                    if ((coeff_16bit[i] & ~BITSTREAM_MASK_SIGN) >> gtli) {
-                        sum_nonzero_coeff++;
-                    }
-                }
-            }
-            coeff_16bit += GROUP_SIZE;
+#if LUT_GC_SERIAL_SUMMATION
+        if (cache_line->gc_lookup_table_size_data_no_sign_handling[gtli] == 0) {
+            return 0;
         }
-
-        //leftover
-        if (leftover) {
-            if (gclis[group] > gtli) {
-                // printf("[%i]", group);
-                for (uint32_t i = 0; i < leftover; i++) {
-                    assert(coeff_16bit[i] != BITSTREAM_MASK_SIGN); //-0 never should happens
-                    if ((coeff_16bit[i] & ~BITSTREAM_MASK_SIGN) >> gtli) {
-                        sum_nonzero_coeff++;
-                    }
-                }
-            }
-        }
-
+#endif
+        return count_nonzero_coeffs_deadzone(coeff_16bit, width, gtli);
 #endif /*SIGN_NOZERO_COEFF_LUT*/
     }
-    else {
+    uint8_t *gclis = precinct->bands[c][b].lines_common[line_idx].gcli_data_ptr;
+    uint32_t sum_nonzero_coeff = 0;
+    uint32_t group = 0;
+    const uint32_t groups = DIV_ROUND_DOWN(width, GROUP_SIZE);
+    const uint32_t leftover = width % GROUP_SIZE;
+    {
         assert(enc_common->picture_header_dynamic.hdr_Qpih == QUANT_TYPE_UNIFORM);
         for (; group < groups; group++) {
             if (gclis[group] > gtli) {

@@ -46,10 +46,6 @@ Supported OS versions:
 - __Build Requirements__
   - Visual Studio* 2022 or 2019 (older version were not tested)
   - CMake 3.10 or later (3.13 or later when building unit tests)
-  - NASM 2.14 or later
-    - Download the `nasm-*-win64.zip` archive from [https://www.nasm.us/pub/nasm/releasebuilds/](https://www.nasm.us/pub/nasm/releasebuilds/)
-    - Copy `nasm.exe` from the archive into a location that is in the `PATH` environment variable (for example: `%USERPROFILE%\AppData\Local\Microsoft\WindowsApps\`)
-    - YASM 1.2.0 or later can be used instead, see [Assembler](#assembler)
 
 - __Build Instructions__
   - Build the project by following the steps below
@@ -76,7 +72,6 @@ Supported OS versions:
 - __Build Requirements__
   - GCC 9.4.0 or later
   - CMake 3.10 or later (3.13 or later when building unit tests)
-  - NASM 2.14 or later, or YASM Assembler version 1.2.0 or later (see [Assembler](#assembler))
 
 - __Build Instructions__
   - `cd Build/linux`
@@ -88,7 +83,6 @@ Supported OS versions:
   - `install` - install the build after building; `prefix=<dir>` sets the installation prefix
   - `static` / `shared` - static or shared library
   - `cc=<compiler>`, `cxx=<compiler>` - C and C++ compilers (for example `cc=clang cxx=clang++`)
-  - `asm=<assembler>` - assembler (for example `asm=nasm`)
   - `sanitizer=<name>` - build with a sanitizer (`Address`, `Memory`, `Thread`, `Undefined`, `Integer`)
   - `no-app` - build the library only, without SvtJpegxsEncApp/SvtJpegxsDecApp (also disables PGO)
   - `lto=on|off`, `pgo=on|off` - see [Link-Time Optimization](#link-time-optimization-lto) and
@@ -102,14 +96,9 @@ Supported OS versions:
 - __API headers location__
   - API headers can be found under `Source/API`
 
-### Assembler
+### Architecture Support
 
-- An assembler is only needed for x86-64 builds. AArch64 builds need no assembler.
-- NASM 2.14 or later is used if it is found. YASM is used if NASM is not found, or when it is
-  selected with `./build.sh asm=yasm` or the CMake option `-DCMAKE_ASM_NASM_COMPILER=yasm`. Older
-  NASM versions stop the configure step with an error.
-- On Linux, only NASM marks the assembly objects as compatible with Intel CET (Control-flow
-  Enforcement Technology). With YASM the library is built without the CET marking.
+- SIMD kernels use C compiler intrinsics (x86-64 SSE4.1/AVX2/AVX-512 and AArch64 NEON); no external assembler (NASM/YASM) is required.
 - On a processor that is neither x86-64 nor AArch64, CMake prints a warning and builds the portable
   C implementations only.
 
