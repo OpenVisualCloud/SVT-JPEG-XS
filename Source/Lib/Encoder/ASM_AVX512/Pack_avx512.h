@@ -18,6 +18,8 @@ void pack_significance_avx512(bitstream_writer_t *bitstream, uint8_t gtli, uint8
 void pack_bitplane_count_significance_avx512(bitstream_writer_t *bitstream, uint8_t *bitplane, uint32_t width, int8_t gtli,
                                              uint8_t *significance_data_max_ptr, int32_t group_size);
 void pack_bitplane_count_no_significance_avx512(bitstream_writer_t *bitstream, uint8_t *bitplane, uint32_t width, int8_t gtli);
+uint32_t pack_sign_avx512(bitstream_writer_t *bitstream, uint16_t *buf_16bit, int32_t width, uint8_t *gclis, int32_t group_size,
+                          uint8_t gtli);
 void pack_data_groups_avx512_gfni(bitstream_writer_t *bitstream, uint16_t *buf_16bit, uint8_t *gclis, uint32_t groups,
                                   uint8_t gtli, uint8_t sign_flag);
 void pack_data_groups_avx512(bitstream_writer_t *bitstream, uint16_t *buf_16bit, uint8_t *gclis, uint32_t groups, uint8_t gtli,

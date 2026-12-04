@@ -84,9 +84,6 @@
 /* Macros SET_* use local variable CPU_FLAGS flags and Bool
  * check_pointer_was_set */
 #define SET_ONLY_C(ptr, c)                                  SET_FUNCTIONS(ptr, c, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
-#define SET_SSE2(ptr, c, sse2)                              SET_FUNCTIONS(ptr, c, 0, 0, sse2, 0, 0, 0, 0, 0, 0, 0)
-#define SET_SSE2_AVX2(ptr, c, sse2, avx2)                   SET_FUNCTIONS(ptr, c, 0, 0, sse2, 0, 0, 0, 0, 0, avx2, 0)
-#define SET_SSE2_AVX512(ptr, c, sse2, avx512)               SET_FUNCTIONS(ptr, c, 0, 0, sse2, 0, 0, 0, 0, 0, 0, avx512)
 #define SET_SSSE3(ptr, c, ssse3)                            SET_FUNCTIONS(ptr, c, 0, 0, 0, 0, ssse3, 0, 0, 0, 0, 0)
 #define SET_SSSE3_AVX2(ptr, c, ssse3, avx2)                 SET_FUNCTIONS(ptr, c, 0, 0, 0, 0, ssse3, 0, 0, 0, avx2, 0)
 #define SET_SSE41(ptr, c, sse4_1)                           SET_FUNCTIONS(ptr, c, 0, 0, 0, 0, 0, sse4_1, 0, 0, 0, 0)
@@ -208,7 +205,7 @@ void setup_encoder_rtcd_internal(CPU_FLAGS flags) {
     SET_NEON(linear_input_scaling_line_16bit_msb, linear_input_scaling_line_16bit_msb_neon);
 
     SET_AVX2_AVX512(pack_data_single_group, pack_data_single_group_c, pack_data_single_group_avx2, pack_data_single_group_avx512);
-    SET_SSE2(gc_precinct_stage_scalar_loop, gc_precinct_stage_scalar_loop_c, gc_precinct_stage_scalar_loop_ASM);
+    SET_ONLY_C(gc_precinct_stage_scalar_loop, gc_precinct_stage_scalar_loop_c);
     SET_NEON(gc_precinct_stage_scalar_loop, gc_precinct_stage_scalar_loop_neon);
     SET_AVX2_AVX512(pack_data_groups, pack_data_groups_c, pack_data_groups_avx2, pack_data_groups_avx512);
 #ifdef ARCH_X86_64
@@ -269,6 +266,14 @@ void setup_encoder_rtcd_internal(CPU_FLAGS flags) {
                     transform_vertical_loop_lf_hf_hf_line_x_input_16bit_msb_c,
                     transform_vertical_loop_lf_hf_hf_line_x_input_16bit_msb_avx2,
                     transform_vertical_loop_lf_hf_hf_line_x_input_16bit_msb_avx512);
+    SET_AVX2_AVX512(transform_vertical_loop_lf_hf_hf_line_x_rct_y_8bit,
+                    transform_vertical_loop_lf_hf_hf_line_x_rct_y_8bit_c,
+                    transform_vertical_loop_lf_hf_hf_line_x_rct_y_8bit_avx2,
+                    transform_vertical_loop_lf_hf_hf_line_x_rct_y_8bit_avx512);
+    SET_AVX2_AVX512(transform_vertical_loop_lf_hf_hf_line_x_rct_diff_8bit,
+                    transform_vertical_loop_lf_hf_hf_line_x_rct_diff_8bit_c,
+                    transform_vertical_loop_lf_hf_hf_line_x_rct_diff_8bit_avx2,
+                    transform_vertical_loop_lf_hf_hf_line_x_rct_diff_8bit_avx512);
     SET_AVX2_AVX512(
         gc_lossless_stats_gtli0, gc_lossless_stats_gtli0_c, gc_lossless_stats_gtli0_avx2, gc_lossless_stats_gtli0_avx512);
     SET_AVX2_AVX512(rc_lut_derive, rc_lut_derive_c, rc_lut_derive_avx2, rc_lut_derive_avx512);
@@ -281,4 +286,18 @@ void setup_encoder_rtcd_internal(CPU_FLAGS flags) {
                     pack_bitplane_count_no_significance_c,
                     pack_bitplane_count_no_significance_avx2,
                     pack_bitplane_count_no_significance_avx512);
+    SET_ONLY_C(pack_sign, pack_sign_c);
+#ifdef ARCH_X86_64
+    if ((flags & CPU_FLAGS_AVX2) && (host_flags & CPU_FLAGS_BMI2) && (host_flags & CPU_FLAGS_POPCNT)) {
+        pack_sign = pack_sign_avx2_bmi2;
+    }
+    if ((flags & CPU_FLAGS_AVX512F) && (host_flags & CPU_FLAGS_AVX512BW) && (host_flags & CPU_FLAGS_BMI2) &&
+        (host_flags & CPU_FLAGS_POPCNT)) {
+        pack_sign = pack_sign_avx512;
+    }
+#endif /* ARCH_X86_64 */
+    SET_AVX2_AVX512(count_nonzero_coeffs_deadzone,
+                    count_nonzero_coeffs_deadzone_c,
+                    count_nonzero_coeffs_deadzone_avx2,
+                    count_nonzero_coeffs_deadzone_avx512);
 }

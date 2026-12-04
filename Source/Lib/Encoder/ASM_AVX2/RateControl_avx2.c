@@ -7,7 +7,9 @@
 #include "RateControl_avx2.h"
 #include "rate_control_helper_avx2.h"
 #include "encoder_dsp_rtcd.h"
+#include "Codestream.h"
 #include "EncDec.h"
+#include "SvtUtility.h"
 #include <string.h>
 
 uint32_t rate_control_calc_vpred_cost_nosigf_avx2(uint32_t gcli_width, uint8_t *gcli_data_top_ptr, uint8_t *gcli_data_ptr,
@@ -175,13 +177,8 @@ void gc_precinct_stage_scalar_avx2(uint8_t *gcli_data_ptr, uint16_t *coeff_data_
                 merge_or |= coeff_data_ptr_16bit[i];
             }
             merge_or <<= 1; //Remove sign bit
-            if (merge_or) {
-                gcli_data_ptr[0] = svt_log2_32(merge_or); //MSB
-                assert(gcli_data_ptr[0] <= TRUNCATION_MAX);
-            }
-            else {
-                gcli_data_ptr[0] = 0;
-            }
+            gcli_data_ptr[0] = (uint8_t)svt_log2_32_fast((uint32_t)merge_or); //MSB
+            assert(gcli_data_ptr[0] <= TRUNCATION_MAX);
         }
     }
 }
@@ -328,33 +325,34 @@ void convert_packed_to_planar_rgb_16bit_avx2(const void *in_rgb, void *out_comp1
  * (bands of the upper decomposition levels are narrow), and there the fixed
  * cost decides everything.
  *
- * The tail is copied into a buffer padded with 0xFF: that value matches no bin,
- * so the extra bytes land nowhere and no separate scalar tail is needed - which
- * is essential for narrow bands, where the whole array is the tail. */
-#define GC_HIST_BIN_AVX2(v, K) \
-    total[K] += (uint32_t)_mm_popcnt_u32((uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8((v), _mm256_set1_epi8((char)(K)))))
+ * The tail is copied into a buffer padded with 0x10: that value matches no bin
+ * and leaves bit 3 clear for the high_bit3 check, so the extra bytes land nowhere
+ * and no separate scalar tail is needed - which is essential for narrow bands,
+ * where the whole array is the tail. */
+#define GC_HIST_BIN_AVX2(v, K, acc) \
+    (acc) += (uint32_t)_mm_popcnt_u32((uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8((v), _mm256_set1_epi8((char)(K)))))
 
-#define GC_HIST_LO_AVX2(v)      \
-    do {                        \
-        GC_HIST_BIN_AVX2(v, 1); \
-        GC_HIST_BIN_AVX2(v, 2); \
-        GC_HIST_BIN_AVX2(v, 3); \
-        GC_HIST_BIN_AVX2(v, 4); \
-        GC_HIST_BIN_AVX2(v, 5); \
-        GC_HIST_BIN_AVX2(v, 6); \
-        GC_HIST_BIN_AVX2(v, 7); \
+#define GC_HIST_LO_AVX2(v)          \
+    do {                            \
+        GC_HIST_BIN_AVX2(v, 1, t1); \
+        GC_HIST_BIN_AVX2(v, 2, t2); \
+        GC_HIST_BIN_AVX2(v, 3, t3); \
+        GC_HIST_BIN_AVX2(v, 4, t4); \
+        GC_HIST_BIN_AVX2(v, 5, t5); \
+        GC_HIST_BIN_AVX2(v, 6, t6); \
+        GC_HIST_BIN_AVX2(v, 7, t7); \
     } while (0)
 
-#define GC_HIST_HI_AVX2(v)       \
-    do {                         \
-        GC_HIST_BIN_AVX2(v, 8);  \
-        GC_HIST_BIN_AVX2(v, 9);  \
-        GC_HIST_BIN_AVX2(v, 10); \
-        GC_HIST_BIN_AVX2(v, 11); \
-        GC_HIST_BIN_AVX2(v, 12); \
-        GC_HIST_BIN_AVX2(v, 13); \
-        GC_HIST_BIN_AVX2(v, 14); \
-        GC_HIST_BIN_AVX2(v, 15); \
+#define GC_HIST_HI_AVX2(v)            \
+    do {                              \
+        GC_HIST_BIN_AVX2(v, 8, t8);   \
+        GC_HIST_BIN_AVX2(v, 9, t9);   \
+        GC_HIST_BIN_AVX2(v, 10, t10); \
+        GC_HIST_BIN_AVX2(v, 11, t11); \
+        GC_HIST_BIN_AVX2(v, 12, t12); \
+        GC_HIST_BIN_AVX2(v, 13, t13); \
+        GC_HIST_BIN_AVX2(v, 14, t14); \
+        GC_HIST_BIN_AVX2(v, 15, t15); \
     } while (0)
 
 void gc_histogram_16_avx2(const uint8_t *data, uint32_t width, uint16_t *hist) {
@@ -366,14 +364,20 @@ void gc_histogram_16_avx2(const uint8_t *data, uint32_t width, uint16_t *hist) {
         return;
     }
 
-    uint32_t total[TRUNCATION_MAX + 1] = {0};
+    uint32_t t1 = 0, t2 = 0, t3 = 0, t4 = 0, t5 = 0, t6 = 0, t7 = 0;
+    uint32_t t8 = 0, t9 = 0, t10 = 0, t11 = 0, t12 = 0, t13 = 0, t14 = 0, t15 = 0;
+    uint32_t saw_hi = 0;
     const __m256i high_bit3 = _mm256_set1_epi8(0x08);
     uint32_t i = 0;
 
     for (; i + 32 <= width; i += 32) {
         const __m256i v = _mm256_loadu_si256((const __m256i *)(data + i));
+        if (_mm256_testz_si256(v, v)) {
+            continue;
+        }
         GC_HIST_LO_AVX2(v);
         if (!_mm256_testz_si256(v, high_bit3)) {
+            saw_hi = 1;
             GC_HIST_HI_AVX2(v);
         }
     }
@@ -385,13 +389,31 @@ void gc_histogram_16_avx2(const uint8_t *data, uint32_t width, uint16_t *hist) {
         const __m256i v = _mm256_loadu_si256((const __m256i *)tail);
         GC_HIST_LO_AVX2(v);
         if (!_mm256_testz_si256(v, high_bit3)) {
+            saw_hi = 1;
             GC_HIST_HI_AVX2(v);
         }
     }
-    uint32_t nonzero = 0;
-    for (uint32_t k = 1; k <= TRUNCATION_MAX; ++k) {
-        hist[k] = (uint16_t)total[k];
-        nonzero += total[k];
+    uint32_t nonzero = t1 + t2 + t3 + t4 + t5 + t6 + t7;
+    hist[1] = (uint16_t)t1;
+    hist[2] = (uint16_t)t2;
+    hist[3] = (uint16_t)t3;
+    hist[4] = (uint16_t)t4;
+    hist[5] = (uint16_t)t5;
+    hist[6] = (uint16_t)t6;
+    hist[7] = (uint16_t)t7;
+    if (saw_hi) {
+        nonzero += t8 + t9 + t10 + t11 + t12 + t13 + t14 + t15;
+        hist[8] = (uint16_t)t8;
+        hist[9] = (uint16_t)t9;
+        hist[10] = (uint16_t)t10;
+        hist[11] = (uint16_t)t11;
+        hist[12] = (uint16_t)t12;
+        hist[13] = (uint16_t)t13;
+        hist[14] = (uint16_t)t14;
+        hist[15] = (uint16_t)t15;
+    }
+    else {
+        _mm_storeu_si128((__m128i *)(hist + 8), _mm_setzero_si128());
     }
     hist[0] = (uint16_t)(width - nonzero);
 }
@@ -683,4 +705,43 @@ void rate_control_calc_vpred_cost_sigf_nosigf_avx2(uint32_t significance_width, 
     bits_sum_nosigf_sse = _mm_hadd_epi32(bits_sum_nosigf_sse, bits_sum_nosigf_sse);
     *pack_size_gcli_no_sigf += _mm_cvtsi128_si32(bits_sum_nosigf_sse);
     *pack_size_gcli_no_sigf += _mm_extract_epi32(bits_sum_nosigf_sse, 1);
+}
+
+uint32_t count_nonzero_coeffs_deadzone_avx2(const uint16_t *coeffs, uint32_t width, uint8_t gtli) {
+    if (gtli >= TRUNCATION_MAX) {
+        return 0;
+    }
+    const __m256i mag_mask = _mm256_set1_epi16((short)~BITSTREAM_MASK_SIGN);
+    const __m256i thresh_m1 = _mm256_set1_epi16((short)((1u << gtli) - 1u));
+    const __m256i ones = _mm256_set1_epi16(1);
+    uint32_t sum = 0;
+    uint32_t i = 0;
+
+    /* Accumulate in 16-bit lanes in chunks of <= 16384 coeffs (max 1024 per lane, well below 32767). */
+    while (i + 16 <= width) {
+        const uint32_t chunk_end = i + MIN(width - i, 16384u);
+        __m256i acc = _mm256_setzero_si256();
+        for (; i + 32 <= chunk_end; i += 32) {
+            const __m256i m0 = _mm256_and_si256(_mm256_loadu_si256((const __m256i *)(coeffs + i)), mag_mask);
+            const __m256i m1 = _mm256_and_si256(_mm256_loadu_si256((const __m256i *)(coeffs + i + 16)), mag_mask);
+            acc = _mm256_sub_epi16(acc, _mm256_cmpgt_epi16(m0, thresh_m1));
+            acc = _mm256_sub_epi16(acc, _mm256_cmpgt_epi16(m1, thresh_m1));
+        }
+        for (; i + 16 <= chunk_end; i += 16) {
+            const __m256i m0 = _mm256_and_si256(_mm256_loadu_si256((const __m256i *)(coeffs + i)), mag_mask);
+            acc = _mm256_sub_epi16(acc, _mm256_cmpgt_epi16(m0, thresh_m1));
+        }
+        const __m256i pair32 = _mm256_madd_epi16(acc, ones);
+        const __m128i s128 = _mm_add_epi32(_mm256_castsi256_si128(pair32), _mm256_extracti128_si256(pair32, 1));
+        const __m128i s64 = _mm_add_epi32(s128, _mm_srli_si128(s128, 8));
+        const __m128i s32 = _mm_add_epi32(s64, _mm_srli_si128(s64, 4));
+        sum += (uint32_t)_mm_cvtsi128_si32(s32);
+    }
+    const uint16_t thresh = (uint16_t)(1u << gtli);
+    for (; i < width; ++i) {
+        if ((coeffs[i] & ~BITSTREAM_MASK_SIGN) >= thresh) {
+            sum++;
+        }
+    }
+    return sum;
 }

@@ -73,22 +73,40 @@ jobs:
 
       - name: 'Fetch: all 6 FFmpeg release branches once, reused by every linux/windows ffmpeg-plugin build job'
         run: |
-          mkdir ffmpeg-source
-          cd ffmpeg-source
-          git init -q
-          git remote add origin https://github.com/FFmpeg/FFmpeg.git
-          for v in 6.1 7.0 7.1 8.0 8.1 9.0; do
-            fetch_attempt=1
-            max_fetch_attempts=5
-            until git fetch --depth 1 origin "release/$v:release/$v"; do
-              if [[ "$fetch_attempt" -ge "$max_fetch_attempts" ]]; then
-                echo "git fetch release/$v failed after $max_fetch_attempts attempts, giving up."
-                exit 1
-              fi
-              fetch_attempt=$((fetch_attempt + 1))
-              echo "git fetch release/$v failed (attempt $((fetch_attempt - 1))/$max_fetch_attempts), retrying in 10s..."
-              sleep 10
-            done
+          refspecs=(
+            release/6.1:release/6.1
+            release/7.0:release/7.0
+            release/7.1:release/7.1
+            release/8.0:release/8.0
+            release/8.1:release/8.1
+            release/9.0:release/9.0
+          )
+          fetch_attempt=1
+          max_fetch_attempts=5
+          while true; do
+            rm -rf ffmpeg-source
+            mkdir ffmpeg-source
+            # Fetch all release branches in one call and disable auto-gc/maintenance so no
+            # detached background `git gc` rewrites .git/shallow or unlinks pack/idx files
+            # while actions/upload-artifact zips ffmpeg-source/.
+            if (
+              cd ffmpeg-source &&
+              git init -q &&
+              git config gc.auto 0 &&
+              git config gc.autoDetach false &&
+              git config maintenance.auto false &&
+              git remote add origin https://github.com/FFmpeg/FFmpeg.git &&
+              git fetch --depth 1 --no-auto-maintenance origin "${refspecs[@]}"
+            ); then
+              break
+            fi
+            if [[ "$fetch_attempt" -ge "$max_fetch_attempts" ]]; then
+              echo "git fetch FFmpeg release branches failed after $max_fetch_attempts attempts, giving up."
+              exit 1
+            fi
+            fetch_attempt=$((fetch_attempt + 1))
+            echo "git fetch FFmpeg release branches failed (attempt $((fetch_attempt - 1))/$max_fetch_attempts), retrying in 10s..."
+            sleep 10
           done
 
       - name: "Archive: upload artifacts"

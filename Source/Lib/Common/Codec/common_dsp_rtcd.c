@@ -127,9 +127,6 @@ CPU_FLAGS get_cpu_flags() {
 /* Macros SET_* use local variable CPU_FLAGS flags and Bool
  * check_pointer_was_set */
 #define SET_ONLY_C(ptr, c)                                  SET_FUNCTIONS(ptr, c, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
-#define SET_SSE2(ptr, c, sse2)                              SET_FUNCTIONS(ptr, c, 0, 0, sse2, 0, 0, 0, 0, 0, 0, 0)
-#define SET_SSE2_AVX2(ptr, c, sse2, avx2)                   SET_FUNCTIONS(ptr, c, 0, 0, sse2, 0, 0, 0, 0, 0, avx2, 0)
-#define SET_SSE2_AVX512(ptr, c, sse2, avx512)               SET_FUNCTIONS(ptr, c, 0, 0, sse2, 0, 0, 0, 0, 0, 0, avx512)
 #define SET_SSSE3(ptr, c, ssse3)                            SET_FUNCTIONS(ptr, c, 0, 0, 0, 0, ssse3, 0, 0, 0, 0, 0)
 #define SET_SSSE3_AVX2(ptr, c, ssse3, avx2)                 SET_FUNCTIONS(ptr, c, 0, 0, 0, 0, ssse3, 0, 0, 0, avx2, 0)
 #define SET_SSE41(ptr, c, sse4_1)                           SET_FUNCTIONS(ptr, c, 0, 0, 0, 0, 0, sse4_1, 0, 0, 0, 0)
@@ -162,7 +159,7 @@ void setup_common_rtcd_internal(CPU_FLAGS flags) {
      * to read the mask; the same is true of this table on AArch64. */
     (void)flags;
 
-    SET_SSE2(svt_log2_32, log2_32_c, Log2_32_ASM);
+    SET_ONLY_C(svt_log2_32, log2_32_c);
     SET_AVX2_AVX512(convert_packed_to_planar_v210,
                     convert_packed_to_planar_v210_c,
                     convert_packed_to_planar_v210_avx2,

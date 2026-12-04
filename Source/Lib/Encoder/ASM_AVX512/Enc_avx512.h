@@ -43,6 +43,15 @@ void transform_vertical_loop_lf_hf_hf_line_x_input_16bit_msb_avx512(uint32_t wid
                                                                     const int32_t* in_hf_prev, const uint16_t* line_0,
                                                                     const uint16_t* line_1, const uint16_t* line_2, uint8_t shift,
                                                                     int32_t offset);
+void transform_vertical_loop_lf_hf_hf_line_x_rct_y_8bit_avx512(uint32_t width, int32_t* out_lf, int32_t* out_hf,
+                                                               const int32_t* in_hf_prev, const uint8_t* r0, const uint8_t* g0,
+                                                               const uint8_t* b0, const uint8_t* r1, const uint8_t* g1,
+                                                               const uint8_t* b1, const uint8_t* r2, const uint8_t* g2,
+                                                               const uint8_t* b2, uint8_t shift, int32_t offset);
+void transform_vertical_loop_lf_hf_hf_line_x_rct_diff_8bit_avx512(uint32_t width, int32_t* out_lf, int32_t* out_hf,
+                                                                  const int32_t* in_hf_prev, const uint8_t* a0, const uint8_t* g0,
+                                                                  const uint8_t* a1, const uint8_t* g1, const uint8_t* a2,
+                                                                  const uint8_t* g2, uint8_t shift);
 void transform_vertical_loop_lf_hf_hf_line_last_even_avx512(uint32_t width, int32_t* out_lf, int32_t* out_hf,
                                                             const int32_t* in_hf_prev, const int32_t* line_0,
                                                             const int32_t* line_1);
@@ -63,6 +72,7 @@ void linear_input_scaling_rct_8bit_avx512(const uint8_t* src0, const uint8_t* sr
                                           int32_t* dst1, int32_t* dst2, uint32_t width, uint8_t shift, int32_t offset);
 void gc_lossless_stats_gtli0_avx512(const uint8_t* data, uint32_t width, uint32_t* out_sum, uint16_t* out_zero);
 void rc_lut_derive_avx512(uint16_t* gc_hist, uint32_t* no_sign_tbl, uint32_t* sign_tbl, uint16_t* sig_hist);
+uint32_t count_nonzero_coeffs_deadzone_avx512(const uint16_t* coeffs, uint32_t width, uint8_t gtli);
 #ifdef __cplusplus
 }
 #endif

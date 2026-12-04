@@ -19,10 +19,8 @@ add_subdirectory(Decoder/Codec)
 # its own these lists are empty and the library is built from the portable C
 # sources alone.
 if(ARCH_X86_64)
-    add_subdirectory(Common/ASM_SSE2)
     add_subdirectory(Common/ASM_AVX2)
     add_subdirectory(Common/ASM_AVX512)
-    add_subdirectory(Encoder/ASM_SSE2)
     add_subdirectory(Encoder/ASM_SSE4_1)
     add_subdirectory(Encoder/ASM_AVX2)
     add_subdirectory(Encoder/ASM_AVX512)

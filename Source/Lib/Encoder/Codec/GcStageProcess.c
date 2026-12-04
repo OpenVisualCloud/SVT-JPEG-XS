@@ -28,13 +28,8 @@ void gc_precinct_stage_scalar_loop_c(uint32_t line_groups_num, uint16_t* coeff_d
         merge_or |= coeff_data_ptr_16bit[3];
         merge_or <<= 1; //Remove sign bit
 
-        if (merge_or) {
-            gcli_data_ptr[0] = svt_log2_32(merge_or); //MSB
-            assert(gcli_data_ptr[0] <= TRUNCATION_MAX);
-        }
-        else {
-            gcli_data_ptr[0] = 0;
-        }
+        gcli_data_ptr[0] = (uint8_t)svt_log2_32_fast((uint32_t)merge_or); //MSB
+        assert(gcli_data_ptr[0] <= TRUNCATION_MAX);
         coeff_data_ptr_16bit += GROUP_SIZE;
         gcli_data_ptr++;
     }
@@ -58,13 +53,8 @@ void gc_precinct_stage_scalar_c(uint8_t* gcli_data_ptr, uint16_t* coeff_data_ptr
             merge_or |= coeff_data_ptr_16bit[i];
         }
         merge_or <<= 1; //Remove sign bit
-        if (merge_or) {
-            gcli_data_ptr[0] = svt_log2_32(merge_or); //MSB
-            assert(gcli_data_ptr[0] <= TRUNCATION_MAX);
-        }
-        else {
-            gcli_data_ptr[0] = 0;
-        }
+        gcli_data_ptr[0] = (uint8_t)svt_log2_32_fast((uint32_t)merge_or); //MSB
+        assert(gcli_data_ptr[0] <= TRUNCATION_MAX);
     }
 }
 
@@ -997,8 +987,27 @@ void precinct_calculate_data(struct PictureControlSet* pcs_ptr, precinct_enc_t* 
     } //planar input image support
     else {
         const int32_t* rct_lines[MAX_COMPONENTS_NUM][13] = {{0}};
-        if (enc_common->hdr_Cpih == 1) {
-            const uint32_t rct_line_idx = precinct->prec_idx * pi->components[0].precinct_height;
+        const uint8_t need_precalc = (enc_common->cpu_profile == CPU_PROFILE_LOW_LATENCY) && (prec_idx_in_slice == 0) &&
+            !can_reuse_dwt_state;
+        const uint32_t rct_line_idx = precinct->prec_idx * pi->components[0].precinct_height;
+        const uint32_t rct_plane_height = pi->components[0].height;
+        const uint8_t can_fuse_v2_rct8 = (enc_common->hdr_Cpih == 1) && (enc_common->cpu_profile == CPU_PROFILE_LOW_LATENCY) &&
+            !need_precalc && (enc_common->picture_header_dynamic.hdr_Tnlt == 0) && (enc_common->bit_depth == 8) &&
+            (pi->comps_num >= 3) && (pi->components[0].decom_v == 2) && (pi->components[1].decom_v == 2) &&
+            (pi->components[2].decom_v == 2) && (rct_plane_height >= 7) && (rct_line_idx < 4 * ((rct_plane_height - 3) / 4)) &&
+            (transform_vertical_loop_lf_hf_hf_line_x_rct_y_8bit != transform_vertical_loop_lf_hf_hf_line_x_rct_y_8bit_c) &&
+            (transform_vertical_loop_lf_hf_hf_line_x_rct_diff_8bit != transform_vertical_loop_lf_hf_hf_line_x_rct_diff_8bit_c);
+        const uint8_t* rct_raw[3][5];
+        if (can_fuse_v2_rct8) {
+            for (uint32_t rc = 0; rc < 3; ++rc) {
+                const uint8_t* base = (const uint8_t*)pcs_ptr->enc_input.image.data_yuv[rc];
+                const size_t stride = (size_t)pcs_ptr->enc_input.image.stride[rc];
+                for (uint32_t k = 0; k < 5; ++k) {
+                    rct_raw[rc][k] = base + (size_t)(rct_line_idx + 2 + k) * stride;
+                }
+            }
+        }
+        else if (enc_common->hdr_Cpih == 1) {
             mct_forward_rct_prepass_planar(pcs_ptr,
                                            rct_line_idx,
                                            buffers_dwt_tmp->rct_scaled_lines,
@@ -1008,55 +1017,95 @@ void precinct_calculate_data(struct PictureControlSet* pcs_ptr, precinct_enc_t* 
         }
 
         for (uint32_t c = 0; c < pi->comps_num; ++c) {
-            const void* plane_buffer_in[13] = {0};
-            const uint32_t line_idx = precinct->prec_idx * pi->components[c].precinct_height;
-            set_planar_input_pointers(line_idx, plane_buffer_in, pcs_ptr, c);
+            if (can_fuse_v2_rct8 && c < 3) {
+                const uint8_t shift_in = (uint8_t)(enc_common->picture_header_dynamic.hdr_Bw - enc_common->bit_depth);
+                const int32_t offset_in = 1 << (enc_common->picture_header_dynamic.hdr_Bw - 1);
+                transform_V0_ptr_t transform_V0_Hn_sub_1 = transform_V0_get_function_ptr(pi->components[c].decom_h - 1);
+                transform_V2_Hx_precinct_input_rct8(&(pi->components[c]),
+                                                    &(enc_common->pi_enc.components[c]),
+                                                    transform_V0_Hn_sub_1,
+                                                    pi->components[c].decom_h,
+                                                    rct_line_idx,
+                                                    pi->components[c].width,
+                                                    rct_plane_height,
+                                                    c,
+                                                    rct_raw[0],
+                                                    rct_raw[1],
+                                                    rct_raw[2],
+                                                    shift_in,
+                                                    offset_in,
+                                                    (uint16_t*)precinct->coeff_buff_ptr_16bit[c],
+                                                    enc_common->picture_header_dynamic.hdr_Fq,
+                                                    buffers_dwt_per_component->V2[c].buffer_prev,
+                                                    buffers_dwt_tmp->V2.buffer_next,
+                                                    buffers_dwt_per_component->V2[c].buffer_on_place,
+                                                    buffers_dwt_tmp->buffer_tmp);
+                int32_t* tmp = buffers_dwt_per_component->V2[c].buffer_prev;
+                buffers_dwt_per_component->V2[c].buffer_prev = buffers_dwt_tmp->V2.buffer_next;
+                buffers_dwt_tmp->V2.buffer_next = tmp;
+            }
+            else {
+                const void* plane_buffer_in[13] = {0};
+                const uint32_t line_idx = precinct->prec_idx * pi->components[c].precinct_height;
+                set_planar_input_pointers(line_idx, plane_buffer_in, pcs_ptr, c);
 
-            if ((enc_common->cpu_profile == CPU_PROFILE_LOW_LATENCY) && (prec_idx_in_slice == 0) && !can_reuse_dwt_state) {
-                //Precalculate only for first precinct in slice, then reuse common data for DWT
-                if (pi->components[c].decom_v == 1) {
-                    precinct_component_calculate_dwt_V1_precalculate_slice(
-                        pcs_ptr, c, precinct->prec_idx, buffers_dwt_tmp, buffers_dwt_per_component, plane_buffer_in, rct_lines[c]);
+                if (need_precalc) {
+                    //Precalculate only for first precinct in slice, then reuse common data for DWT
+                    if (pi->components[c].decom_v == 1) {
+                        precinct_component_calculate_dwt_V1_precalculate_slice(pcs_ptr,
+                                                                               c,
+                                                                               precinct->prec_idx,
+                                                                               buffers_dwt_tmp,
+                                                                               buffers_dwt_per_component,
+                                                                               plane_buffer_in,
+                                                                               rct_lines[c]);
+                    }
+                    else if (pi->components[c].decom_v == 2) {
+                        precinct_component_calculate_dwt_V2_precalculate_slice(pcs_ptr,
+                                                                               c,
+                                                                               precinct->prec_idx,
+                                                                               buffers_dwt_tmp,
+                                                                               buffers_dwt_per_component,
+                                                                               plane_buffer_in,
+                                                                               rct_lines[c]);
+                    }
                 }
-                else if (pi->components[c].decom_v == 2) {
-                    precinct_component_calculate_dwt_V2_precalculate_slice(
-                        pcs_ptr, c, precinct->prec_idx, buffers_dwt_tmp, buffers_dwt_per_component, plane_buffer_in, rct_lines[c]);
-                }
-            }
 
-            if (pi->components[c].decom_v == 0) {
-                precinct_component_calculate_dwt_V0(pcs_ptr, precinct, c, buffers_dwt_tmp, plane_buffer_in[0], rct_lines[c][0]);
-            }
-            else if (enc_common->cpu_profile == CPU_PROFILE_LOW_LATENCY) {
-                if (pi->components[c].decom_v == 1) {
-                    precinct_component_calculate_dwt_V1(pcs_ptr,
-                                                        c,
-                                                        precinct->prec_idx,
-                                                        (uint16_t*)precinct->coeff_buff_ptr_16bit[c],
-                                                        buffers_dwt_tmp,
-                                                        buffers_dwt_per_component,
-                                                        plane_buffer_in,
-                                                        rct_lines[c]);
+                if (pi->components[c].decom_v == 0) {
+                    precinct_component_calculate_dwt_V0(
+                        pcs_ptr, precinct, c, buffers_dwt_tmp, plane_buffer_in[0], rct_lines[c][0]);
                 }
-                else if (pi->components[c].decom_v == 2) {
-                    precinct_component_calculate_dwt_V2(pcs_ptr,
-                                                        c,
-                                                        precinct->prec_idx,
-                                                        (uint16_t*)precinct->coeff_buff_ptr_16bit[c],
-                                                        buffers_dwt_tmp,
-                                                        buffers_dwt_per_component,
-                                                        plane_buffer_in,
-                                                        rct_lines[c]);
+                else if (enc_common->cpu_profile == CPU_PROFILE_LOW_LATENCY) {
+                    if (pi->components[c].decom_v == 1) {
+                        precinct_component_calculate_dwt_V1(pcs_ptr,
+                                                            c,
+                                                            precinct->prec_idx,
+                                                            (uint16_t*)precinct->coeff_buff_ptr_16bit[c],
+                                                            buffers_dwt_tmp,
+                                                            buffers_dwt_per_component,
+                                                            plane_buffer_in,
+                                                            rct_lines[c]);
+                    }
+                    else if (pi->components[c].decom_v == 2) {
+                        precinct_component_calculate_dwt_V2(pcs_ptr,
+                                                            c,
+                                                            precinct->prec_idx,
+                                                            (uint16_t*)precinct->coeff_buff_ptr_16bit[c],
+                                                            buffers_dwt_tmp,
+                                                            buffers_dwt_per_component,
+                                                            plane_buffer_in,
+                                                            rct_lines[c]);
+                    }
                 }
-            }
-            else if (enc_common->cpu_profile == CPU_PROFILE_CPU) {
-                /*Sync with DWT threads.*/
-                if (pi->components[c].decom_v != 0) {
-                    /*Acquire load on every iteration, including the first: when the DWT thread is
-                      already ahead the semaphore is never waited on, so the load is the only thing
-                      ordering this thread against the DWT thread's coefficient writes.*/
-                    while (SVT_ATOMIC_LOAD32(&pack_input->sync_dwt_component_done_flag[c]) == 0) {
-                        svt_jxs_block_on_semaphore(pack_input->sync_dwt_semaphore);
+                else if (enc_common->cpu_profile == CPU_PROFILE_CPU) {
+                    /*Sync with DWT threads.*/
+                    if (pi->components[c].decom_v != 0) {
+                        /*Acquire load on every iteration, including the first: when the DWT thread is
+                          already ahead the semaphore is never waited on, so the load is the only thing
+                          ordering this thread against the DWT thread's coefficient writes.*/
+                        while (SVT_ATOMIC_LOAD32(&pack_input->sync_dwt_component_done_flag[c]) == 0) {
+                            svt_jxs_block_on_semaphore(pack_input->sync_dwt_semaphore);
+                        }
                     }
                 }
             }

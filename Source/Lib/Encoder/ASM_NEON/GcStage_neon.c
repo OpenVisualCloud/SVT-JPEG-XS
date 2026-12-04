@@ -39,13 +39,8 @@ void gc_precinct_stage_scalar_loop_neon(uint32_t line_groups_num, uint16_t *coef
         merge_or |= coeff_data_ptr_16bit[3];
         merge_or <<= 1; //Remove sign bit
 
-        if (merge_or) {
-            gcli_data_ptr[0] = svt_log2_32(merge_or); //MSB
-            assert(gcli_data_ptr[0] <= TRUNCATION_MAX);
-        }
-        else {
-            gcli_data_ptr[0] = 0;
-        }
+        gcli_data_ptr[0] = (uint8_t)svt_log2_32_fast((uint32_t)merge_or); //MSB
+        assert(gcli_data_ptr[0] <= TRUNCATION_MAX);
         coeff_data_ptr_16bit += GROUP_SIZE;
         gcli_data_ptr++;
     }

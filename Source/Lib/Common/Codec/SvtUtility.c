@@ -51,15 +51,5 @@ uint64_t log2f_64_c(uint64_t x) {
   *  the log2f of a 32-bit number
   *****************************************/
 uint32_t log2_32_c(uint32_t x) {
-    uint32_t log = 0;
-    int32_t i;
-    for (i = 4; i >= 0; --i) {
-        const uint32_t shift = (1 << i);
-        const uint32_t n = x >> shift;
-        if (n != 0) {
-            x = n;
-            log += shift;
-        }
-    }
-    return log;
+    return svt_log2_32_fast(x);
 }
