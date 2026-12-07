@@ -329,21 +329,29 @@ void pack_data_groups_c(bitstream_writer_t* bitstream, uint16_t* buf_16bit, uint
 }
 
 static void pack_data_c(bitstream_writer_t* bitstream, uint16_t* buf_16bit, uint32_t width, uint8_t* gclis, int32_t group_size,
-                        uint8_t gtli, uint8_t sign_flag) {
+                        uint8_t gtli, uint8_t sign_flag, uint8_t fuse_deadzone_quant) {
     UNUSED(group_size);
     assert(group_size == GROUP_SIZE);
     const uint32_t groups = DIV_ROUND_DOWN(width, GROUP_SIZE);
     const uint32_t leftover = width % GROUP_SIZE;
     if (sign_flag == 0) {
-        pack_data_groups(bitstream, buf_16bit, gclis, groups, gtli, sign_flag);
+        if (fuse_deadzone_quant && gtli) {
+            assert(pack_data_groups_deadzone != NULL);
+            pack_data_groups_deadzone(bitstream, buf_16bit, gclis, groups, gtli);
+        }
+        else {
+            pack_data_groups(bitstream, buf_16bit, gclis, groups, gtli, sign_flag);
+        }
         uint32_t group = groups;
         buf_16bit += groups * GROUP_SIZE;
 
         if (leftover) {
             if (gclis[group] > gtli) {
+                const uint16_t dz_mask = (fuse_deadzone_quant && gtli) ? (uint16_t)(0x7FFFu & ~((1u << gtli) - 1u)) : 0xFFFFu;
                 for (uint32_t i = 0; i < GROUP_SIZE; i++) {
                     if (group * GROUP_SIZE + i < width) {
-                        write_1_bit(bitstream, (uint8_t)(buf_16bit[i] >> BITSTREAM_BIT_POSITION_SIGN));
+                        const uint8_t s = (buf_16bit[i] & dz_mask) ? (uint8_t)(buf_16bit[i] >> BITSTREAM_BIT_POSITION_SIGN) : 0;
+                        write_1_bit(bitstream, s);
                     }
                     else {
                         write_1_bit(bitstream, 0);
@@ -426,7 +434,7 @@ uint32_t pack_sign_c(bitstream_writer_t* bitstream, uint16_t* buf_16bit, int32_t
 }
 
 SvtJxsErrorType_t pack_precinct(bitstream_writer_t* bitstream, pi_t* pi, precinct_enc_t* precinct,
-                                SignHandlingStrategy coding_signs_handling) {
+                                SignHandlingStrategy coding_signs_handling, uint8_t fuse_deadzone_quant) {
     int bits_pos_begin = bitstream_writer_get_used_bits(bitstream);
     const uint8_t sign_flag = !!coding_signs_handling;
     uint32_t precinct_signs_retrieve_bytes = 0;
@@ -668,7 +676,8 @@ SvtJxsErrorType_t pack_precinct(bitstream_writer_t* bitstream, pi_t* pi, precinc
                                 band->lines_common[line_idx].gcli_data_ptr,
                                 pi->coeff_group_size,
                                 band->gtli,
-                                sign_flag);
+                                sign_flag,
+                                fuse_deadzone_quant);
                 }
             }
         }

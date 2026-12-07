@@ -1396,10 +1396,502 @@ static SvtJxsErrorType_t rate_control_find_best_refinement_fast_no_vpred_no_sign
     return ret;
 }
 
+#if LUT_GC_SERIAL_SUMMATION && LUT_SIGNIFICANE && LUT_SIGNIFICANE_SERIAL_SUMMATION
+static INLINE uint8_t eval_gtli_r0(uint8_t gain, uint8_t q) {
+    if (q <= gain) {
+        return 0;
+    }
+    const uint8_t t = (uint8_t)(q - gain);
+    return (t > TRUNCATION_MAX) ? TRUNCATION_MAX : t;
+}
+
+static INLINE uint8_t eval_gtli_r1(uint8_t gain, uint8_t q) {
+    if ((uint32_t)q <= (uint32_t)gain + 1u) {
+        return 0;
+    }
+    const uint32_t t = (uint32_t)q - (uint32_t)gain - 1u;
+    return (uint8_t)((t > TRUNCATION_MAX) ? TRUNCATION_MAX : t);
+}
+
+static INLINE uint32_t eval_packet_bytes_fast(uint32_t data_bits, uint32_t sig_bits, uint32_t gcli_bits, uint8_t hdr_Rl,
+                                              uint32_t raw_bytes) {
+    const uint32_t data_bytes = BITS_TO_BYTE_WITH_ALIGN(data_bits);
+    const uint32_t sig_bytes = BITS_TO_BYTE_WITH_ALIGN(sig_bits);
+    const uint32_t gcli_bytes = BITS_TO_BYTE_WITH_ALIGN(gcli_bits);
+    const uint32_t gs_bytes = (hdr_Rl && (sig_bytes + gcli_bytes > raw_bytes)) ? raw_bytes : (sig_bytes + gcli_bytes);
+    return data_bytes + gs_bytes;
+}
+
+static INLINE CodingMethodBand eval_band_lines_fast(const precinct_info_t *p_info, const struct band_data_enc *band,
+                                                    uint32_t c, uint32_t b, uint8_t gtli, uint8_t coding_sig,
+                                                    uint32_t out_data_bits[MAX_BAND_LINES],
+                                                    uint32_t out_sig_bits[MAX_BAND_LINES],
+                                                    uint32_t out_gcli_bits[MAX_BAND_LINES]) {
+    const uint32_t height_lines = p_info->b_info[c][b].height;
+    if (!coding_sig) {
+        for (uint32_t l = 0; l < height_lines; ++l) {
+            const rc_cache_band_line_t *const cl = &band->lines_common[l].rc_cache_line;
+            const uint32_t sum_data = cl->gc_lookup_table_size_data_no_sign_handling[gtli];
+            out_data_bits[l] = sum_data << 2;
+            out_sig_bits[l] = 0;
+            out_gcli_bits[l] = sum_data + cl->gc_lookup_table[gtli];
+        }
+        return METHOD_ZERO_SIGNIFICANCE_DISABLE;
+    }
+
+    const uint32_t gcli_width = p_info->b_info[c][b].gcli_width;
+    const uint32_t significance_width = p_info->b_info[c][b].significance_width;
+    const uint32_t full_group = gcli_width >> 3;
+    const uint32_t sig_tail_rem = gcli_width & 7u;
+
+    if (height_lines == 1) {
+        const rc_cache_band_line_t *const cl = &band->lines_common[0].rc_cache_line;
+        const uint32_t sum_data = cl->gc_lookup_table_size_data_no_sign_handling[gtli];
+        const uint32_t no_sig = sum_data + cl->gc_lookup_table[gtli];
+        out_data_bits[0] = sum_data << 2;
+        uint32_t sig_zeroed = (uint32_t)cl->significance_max_lookup_table[gtli] << 3;
+        if (sig_tail_rem && band->lines_common[0].significance_data_max_ptr[full_group] <= gtli) {
+            sig_zeroed += sig_tail_rem;
+        }
+        if (sig_zeroed > significance_width) {
+            out_sig_bits[0] = significance_width;
+            out_gcli_bits[0] = no_sig - sig_zeroed;
+            return METHOD_ZERO_SIGNIFICANCE_ENABLE;
+        }
+        out_sig_bits[0] = 0;
+        out_gcli_bits[0] = no_sig;
+        return METHOD_ZERO_SIGNIFICANCE_DISABLE;
+    }
+
+    uint32_t total_sig_zeroed = 0;
+    uint32_t sig_zeroed_arr[MAX_BAND_LINES];
+    for (uint32_t l = 0; l < height_lines; ++l) {
+        const rc_cache_band_line_t *const cl = &band->lines_common[l].rc_cache_line;
+        const uint32_t sum_data = cl->gc_lookup_table_size_data_no_sign_handling[gtli];
+        const uint32_t no_sig = sum_data + cl->gc_lookup_table[gtli];
+        out_data_bits[l] = sum_data << 2;
+        out_gcli_bits[l] = no_sig;
+        uint32_t sz = (uint32_t)cl->significance_max_lookup_table[gtli] << 3;
+        if (sig_tail_rem && band->lines_common[l].significance_data_max_ptr[full_group] <= gtli) {
+            sz += sig_tail_rem;
+        }
+        sig_zeroed_arr[l] = sz;
+        total_sig_zeroed += sz;
+    }
+    if (total_sig_zeroed > significance_width * height_lines) {
+        for (uint32_t l = 0; l < height_lines; ++l) {
+            out_sig_bits[l] = significance_width;
+            out_gcli_bits[l] -= sig_zeroed_arr[l];
+        }
+        return METHOD_ZERO_SIGNIFICANCE_ENABLE;
+    }
+    for (uint32_t l = 0; l < height_lines; ++l) {
+        out_sig_bits[l] = 0;
+    }
+    return METHOD_ZERO_SIGNIFICANCE_DISABLE;
+}
+
+/* Stack-only budget evaluation at (q, refinement=0) without mutating precinct->bands caches.
+ * Returns 1 if truncation is empty (all bands gtli == TRUNCATION_MAX), else 0 with *out_budget_bytes set. */
+static int eval_q_budget_fast(const svt_jpeg_xs_encoder_common_t *enc_common, const precinct_enc_t *precinct, uint8_t q,
+                              uint32_t *out_budget_bytes) {
+    const pi_t *const pi = &enc_common->pi;
+    const pi_enc_t *const pi_enc = &enc_common->pi_enc;
+    const precinct_info_t *const p_info = precinct->p_info;
+    const uint32_t packets_num = pi->packets_num;
+    const uint8_t coding_sig = enc_common->coding_significance;
+    const uint8_t hdr_Rl = enc_common->picture_header_dynamic.hdr_Rl;
+
+    uint32_t pkt_data[MAX_PACKETS_NUM];
+    uint32_t pkt_sig[MAX_PACKETS_NUM];
+    uint32_t pkt_gcli[MAX_PACKETS_NUM];
+    for (uint32_t p = 0; p < packets_num; ++p) {
+        pkt_data[p] = 0;
+        pkt_sig[p] = 0;
+        pkt_gcli[p] = 0;
+    }
+
+    int empty = 1;
+    const uint32_t n_bands = pi_enc->bands_by_priority_num;
+    for (uint32_t k = 0; k < n_bands; ++k) {
+        const pi_enc_prio_band_t *const pb = &pi_enc->bands_by_priority[k];
+        const uint8_t gtli = eval_gtli_r0(pb->gain, q);
+        if (gtli != TRUNCATION_MAX) {
+            empty = 0;
+        }
+        const uint32_t c = pb->comp_id;
+        const uint32_t b = pb->band_id;
+        const uint32_t height_lines = p_info->b_info[c][b].height;
+        if (height_lines == 0) {
+            continue;
+        }
+        uint32_t bd[MAX_BAND_LINES], bs[MAX_BAND_LINES], bg[MAX_BAND_LINES];
+        eval_band_lines_fast(p_info, &precinct->bands[c][b], c, b, gtli, coding_sig, bd, bs, bg);
+        for (uint32_t l = 0; l < height_lines; ++l) {
+            const uint8_t p = pb->pkt_idx[l];
+            assert(p < packets_num);
+            pkt_data[p] += bd[l];
+            pkt_sig[p] += bs[l];
+            pkt_gcli[p] += bg[l];
+        }
+    }
+
+    if (empty) {
+        return 1;
+    }
+
+    uint32_t total = 0;
+    for (uint32_t p = 0; p < packets_num; ++p) {
+        total += eval_packet_bytes_fast(pkt_data[p], pkt_sig[p], pkt_gcli[p], hdr_Rl, p_info->packet_size_gcli_raw_bytes[p]);
+    }
+    *out_budget_bytes = total;
+    return 0;
+}
+
+/* Fast bit-exact Q+R search when VPRED and sign handling are disabled:
+ * 1) Warm-start Q search from previous precinct's Q with local +-1 probe before binary search,
+ *    using stack-only evaluation (no band_cache write/read thrash).
+ * 2) Priority-ordered incremental refinement walk from (best_q, 0), updating only the 1-2 packets
+ *    touched by each refined band.
+ * 3) Single final commit of winning (Q, R) state into precinct. */
+static SvtJxsErrorType_t rate_control_find_best_qr_fast(svt_jpeg_xs_encoder_common_t *enc_common, uint32_t budget_bytes,
+                                                        precinct_enc_t *precinct, uint8_t *out_quantization,
+                                                        uint8_t *out_refinement, uint32_t *out_data_bytes) {
+    const pi_t *const pi = &enc_common->pi;
+    const pi_enc_t *const pi_enc = &enc_common->pi_enc;
+    const precinct_info_t *const p_info = precinct->p_info;
+    const uint8_t max_q = pi_enc->max_quantization;
+    const uint8_t max_r = pi_enc->max_refinement;
+    const uint32_t packets_num = pi->packets_num;
+    const uint32_t n_bands = pi_enc->bands_by_priority_num;
+    const uint8_t coding_sig = enc_common->coding_significance;
+    const uint8_t hdr_Rl = enc_common->picture_header_dynamic.hdr_Rl;
+
+    assert(pi->coeff_group_size == GROUP_SIZE);
+    assert(pi->significance_group_size == SIGNIFICANCE_GROUP_SIZE);
+
+    /* Phase 1: Warm-start Q search (budget is monotonically non-increasing in Q). */
+    int32_t lo = 0;
+    int32_t hi = (int32_t)max_q;
+    int32_t best_q = -1;
+
+    uint8_t hint_q = precinct->rc_hint_valid ? precinct->rc_hint_q : 6u;
+    if (hint_q > max_q) {
+        hint_q = max_q >> 1;
+    }
+
+    uint32_t b_eval = 0;
+    int empty = eval_q_budget_fast(enc_common, precinct, hint_q, &b_eval);
+    if (empty) {
+        hi = (int32_t)hint_q - 1;
+    }
+    else if (b_eval <= budget_bytes) {
+        best_q = (int32_t)hint_q;
+        hi = (int32_t)hint_q - 1;
+        if (hi >= lo) {
+            /* Probe hint_q - 1 directly: if it exceeds budget, hint_q is exact minimum. */
+            const uint8_t q_prev = (uint8_t)hi;
+            int e_prev = eval_q_budget_fast(enc_common, precinct, q_prev, &b_eval);
+            if (e_prev) {
+                hi = (int32_t)q_prev - 1;
+            }
+            else if (b_eval <= budget_bytes) {
+                best_q = (int32_t)q_prev;
+                hi = (int32_t)q_prev - 1;
+            }
+            else {
+                lo = (int32_t)q_prev + 1; /* hi < lo -> done in 2 probes */
+            }
+        }
+    }
+    else {
+        lo = (int32_t)hint_q + 1;
+        if (lo <= hi) {
+            /* Probe hint_q + 1 directly: if it fits, hint_q + 1 is exact minimum. */
+            const uint8_t q_next = (uint8_t)lo;
+            int e_next = eval_q_budget_fast(enc_common, precinct, q_next, &b_eval);
+            if (e_next) {
+                hi = (int32_t)q_next - 1; /* all >= q_next are empty -> done */
+            }
+            else if (b_eval <= budget_bytes) {
+                best_q = (int32_t)q_next;
+                hi = (int32_t)q_next - 1; /* hi < lo -> done in 2 probes */
+            }
+            else {
+                lo = (int32_t)q_next + 1;
+            }
+        }
+    }
+
+    while (lo <= hi) {
+        const int32_t mid = (lo + hi) >> 1;
+        int e_mid = eval_q_budget_fast(enc_common, precinct, (uint8_t)mid, &b_eval);
+        if (e_mid) {
+            hi = mid - 1;
+        }
+        else if (b_eval <= budget_bytes) {
+            best_q = mid;
+            hi = mid - 1;
+        }
+        else {
+            lo = mid + 1;
+        }
+    }
+
+    if (best_q < 0) {
+        return SvtJxsErrorEncodeFrameError;
+    }
+
+    /* Phase 2: Build (best_q, R=0) baseline and walk refinement R=0..max_r-1 incrementally. */
+    uint8_t b_gtli[MAX_BANDS_NUM];
+    CodingMethodBand b_method[MAX_BANDS_NUM];
+    uint32_t b_data[MAX_BANDS_NUM][MAX_BAND_LINES];
+    uint32_t b_sig[MAX_BANDS_NUM][MAX_BAND_LINES];
+    uint32_t b_gcli[MAX_BANDS_NUM][MAX_BAND_LINES];
+
+    uint32_t pkt_data[MAX_PACKETS_NUM];
+    uint32_t pkt_sig[MAX_PACKETS_NUM];
+    uint32_t pkt_gcli[MAX_PACKETS_NUM];
+    uint32_t pkt_bytes[MAX_PACKETS_NUM];
+    for (uint32_t p = 0; p < packets_num; ++p) {
+        pkt_data[p] = 0;
+        pkt_sig[p] = 0;
+        pkt_gcli[p] = 0;
+    }
+
+    for (uint32_t k = 0; k < n_bands; ++k) {
+        const pi_enc_prio_band_t *const pb = &pi_enc->bands_by_priority[k];
+        const uint8_t gtli = eval_gtli_r0(pb->gain, (uint8_t)best_q);
+        b_gtli[k] = gtli;
+        const uint32_t c = pb->comp_id;
+        const uint32_t b = pb->band_id;
+        const uint32_t height_lines = p_info->b_info[c][b].height;
+        if (height_lines == 0) {
+            b_method[k] = METHOD_INVALID;
+            continue;
+        }
+        b_method[k] = eval_band_lines_fast(
+            p_info, &precinct->bands[c][b], c, b, gtli, coding_sig, b_data[k], b_sig[k], b_gcli[k]);
+        for (uint32_t l = 0; l < height_lines; ++l) {
+            const uint8_t p = pb->pkt_idx[l];
+            assert(p < packets_num);
+            pkt_data[p] += b_data[k][l];
+            pkt_sig[p] += b_sig[k][l];
+            pkt_gcli[p] += b_gcli[k][l];
+        }
+    }
+
+    uint32_t total_bytes = 0;
+    for (uint32_t p = 0; p < packets_num; ++p) {
+        pkt_bytes[p] = eval_packet_bytes_fast(pkt_data[p], pkt_sig[p], pkt_gcli[p], hdr_Rl, p_info->packet_size_gcli_raw_bytes[p]);
+        total_bytes += pkt_bytes[p];
+    }
+
+    uint8_t best_r = 0;
+    uint32_t cursor = 0;
+    for (uint8_t r = 0; r < max_r; ++r) {
+        while (cursor < n_bands && pi_enc->bands_by_priority[cursor].priority < r) {
+            cursor++;
+        }
+        uint32_t k_end = cursor;
+        while (k_end < n_bands && pi_enc->bands_by_priority[k_end].priority == r) {
+            k_end++;
+        }
+
+        if (cursor == k_end) {
+            best_r = (uint8_t)(r + 1);
+            continue;
+        }
+
+        if (k_end == cursor + 1) {
+            /* Common case: exactly one band has priority == r. */
+            const uint32_t j = cursor;
+            const pi_enc_prio_band_t *const pb = &pi_enc->bands_by_priority[j];
+            const uint32_t c = pb->comp_id;
+            const uint32_t b = pb->band_id;
+            const uint32_t height_lines = p_info->b_info[c][b].height;
+            const uint8_t new_gtli = eval_gtli_r1(pb->gain, (uint8_t)best_q);
+            if (new_gtli == b_gtli[j] || height_lines == 0) {
+                b_gtli[j] = new_gtli;
+                best_r = (uint8_t)(r + 1);
+                cursor = k_end;
+                continue;
+            }
+            uint32_t nd[MAX_BAND_LINES], ns[MAX_BAND_LINES], ng[MAX_BAND_LINES];
+            const CodingMethodBand nm = eval_band_lines_fast(
+                p_info, &precinct->bands[c][b], c, b, new_gtli, coding_sig, nd, ns, ng);
+            uint32_t cand_total = total_bytes;
+            uint32_t new_pb[MAX_BAND_LINES];
+            for (uint32_t l = 0; l < height_lines; ++l) {
+                const uint8_t p = pb->pkt_idx[l];
+                assert(p < packets_num);
+                const uint32_t pd = pkt_data[p] - b_data[j][l] + nd[l];
+                const uint32_t ps = pkt_sig[p] - b_sig[j][l] + ns[l];
+                const uint32_t pg = pkt_gcli[p] - b_gcli[j][l] + ng[l];
+                new_pb[l] = eval_packet_bytes_fast(pd, ps, pg, hdr_Rl, p_info->packet_size_gcli_raw_bytes[p]);
+                cand_total = cand_total - pkt_bytes[p] + new_pb[l];
+            }
+            if (cand_total <= budget_bytes) {
+                for (uint32_t l = 0; l < height_lines; ++l) {
+                    const uint8_t p = pb->pkt_idx[l];
+                    pkt_data[p] = pkt_data[p] - b_data[j][l] + nd[l];
+                    pkt_sig[p] = pkt_sig[p] - b_sig[j][l] + ns[l];
+                    pkt_gcli[p] = pkt_gcli[p] - b_gcli[j][l] + ng[l];
+                    pkt_bytes[p] = new_pb[l];
+                    b_data[j][l] = nd[l];
+                    b_sig[j][l] = ns[l];
+                    b_gcli[j][l] = ng[l];
+                }
+                b_gtli[j] = new_gtli;
+                b_method[j] = nm;
+                total_bytes = cand_total;
+                best_r = (uint8_t)(r + 1);
+                cursor = k_end;
+            }
+            else {
+                break;
+            }
+        }
+        else {
+            /* Multiple bands share priority == r (custom weight table). */
+            uint32_t tmp_data[MAX_PACKETS_NUM], tmp_sig[MAX_PACKETS_NUM], tmp_gcli[MAX_PACKETS_NUM];
+            memcpy(tmp_data, pkt_data, packets_num * sizeof(uint32_t));
+            memcpy(tmp_sig, pkt_sig, packets_num * sizeof(uint32_t));
+            memcpy(tmp_gcli, pkt_gcli, packets_num * sizeof(uint32_t));
+
+            uint32_t grp_nd[MAX_BANDS_NUM][MAX_BAND_LINES];
+            uint32_t grp_ns[MAX_BANDS_NUM][MAX_BAND_LINES];
+            uint32_t grp_ng[MAX_BANDS_NUM][MAX_BAND_LINES];
+            CodingMethodBand grp_nm[MAX_BANDS_NUM];
+            uint8_t grp_new_gtli[MAX_BANDS_NUM];
+            uint8_t any_changed = 0;
+
+            for (uint32_t j = cursor; j < k_end; ++j) {
+                const pi_enc_prio_band_t *const pb = &pi_enc->bands_by_priority[j];
+                const uint32_t c = pb->comp_id;
+                const uint32_t b = pb->band_id;
+                const uint32_t height_lines = p_info->b_info[c][b].height;
+                grp_new_gtli[j] = eval_gtli_r1(pb->gain, (uint8_t)best_q);
+                if (grp_new_gtli[j] == b_gtli[j] || height_lines == 0) {
+                    continue;
+                }
+                any_changed = 1;
+                grp_nm[j] = eval_band_lines_fast(
+                    p_info, &precinct->bands[c][b], c, b, grp_new_gtli[j], coding_sig, grp_nd[j], grp_ns[j], grp_ng[j]);
+                for (uint32_t l = 0; l < height_lines; ++l) {
+                    const uint8_t p = pb->pkt_idx[l];
+                    assert(p < packets_num);
+                    tmp_data[p] = tmp_data[p] - b_data[j][l] + grp_nd[j][l];
+                    tmp_sig[p] = tmp_sig[p] - b_sig[j][l] + grp_ns[j][l];
+                    tmp_gcli[p] = tmp_gcli[p] - b_gcli[j][l] + grp_ng[j][l];
+                }
+            }
+            if (!any_changed) {
+                for (uint32_t j = cursor; j < k_end; ++j) {
+                    b_gtli[j] = grp_new_gtli[j];
+                }
+                best_r = (uint8_t)(r + 1);
+                cursor = k_end;
+                continue;
+            }
+            uint32_t cand_total = 0;
+            uint32_t tmp_bytes[MAX_PACKETS_NUM];
+            for (uint32_t p = 0; p < packets_num; ++p) {
+                tmp_bytes[p] = eval_packet_bytes_fast(
+                    tmp_data[p], tmp_sig[p], tmp_gcli[p], hdr_Rl, p_info->packet_size_gcli_raw_bytes[p]);
+                cand_total += tmp_bytes[p];
+            }
+            if (cand_total <= budget_bytes) {
+                memcpy(pkt_data, tmp_data, packets_num * sizeof(uint32_t));
+                memcpy(pkt_sig, tmp_sig, packets_num * sizeof(uint32_t));
+                memcpy(pkt_gcli, tmp_gcli, packets_num * sizeof(uint32_t));
+                memcpy(pkt_bytes, tmp_bytes, packets_num * sizeof(uint32_t));
+                for (uint32_t j = cursor; j < k_end; ++j) {
+                    const pi_enc_prio_band_t *const pb = &pi_enc->bands_by_priority[j];
+                    const uint32_t height_lines = p_info->b_info[pb->comp_id][pb->band_id].height;
+                    if (grp_new_gtli[j] == b_gtli[j]) {
+                        continue;
+                    }
+                    b_gtli[j] = grp_new_gtli[j];
+                    if (height_lines == 0) {
+                        continue;
+                    }
+                    b_method[j] = grp_nm[j];
+                    for (uint32_t l = 0; l < height_lines; ++l) {
+                        b_data[j][l] = grp_nd[j][l];
+                        b_sig[j][l] = grp_ns[j][l];
+                        b_gcli[j][l] = grp_ng[j][l];
+                    }
+                }
+                total_bytes = cand_total;
+                best_r = (uint8_t)(r + 1);
+                cursor = k_end;
+            }
+            else {
+                break;
+            }
+        }
+    }
+
+    /* Phase 3: Commit final winning (best_q, best_r) state once into precinct. */
+    for (uint32_t k = 0; k < n_bands; ++k) {
+        const pi_enc_prio_band_t *const pb = &pi_enc->bands_by_priority[k];
+        const uint32_t c = pb->comp_id;
+        const uint32_t b = pb->band_id;
+        struct band_data_enc *const band = &precinct->bands[c][b];
+        band->gtli = b_gtli[k];
+        const uint32_t height_lines = p_info->b_info[c][b].height;
+        if (height_lines == 0) {
+            continue;
+        }
+        struct band_data_enc_cache *const bc = band->cache_actual;
+        bc->gtli_rc_last_calculated = b_gtli[k];
+        bc->pack_method = b_method[k];
+        for (uint32_t l = 0; l < height_lines; ++l) {
+            bc->lines[l].pack_size_data_bits = b_data[k][l];
+            bc->lines[l].packet_size_signs_handling_bits = 0;
+            bc->lines[l].pack_size_significance_bits = b_sig[k][l];
+            bc->lines[l].pack_size_gcli_bits = b_gcli[k][l];
+        }
+    }
+
+    for (uint32_t p = 0; p < packets_num; ++p) {
+        precinct->packet_size_data_bytes[p] = BITS_TO_BYTE_WITH_ALIGN(pkt_data[p]);
+        precinct->packet_size_signs_handling_bytes[p] = 0;
+        const uint32_t sig_bytes = BITS_TO_BYTE_WITH_ALIGN(pkt_sig[p]);
+        const uint32_t gcli_bytes = BITS_TO_BYTE_WITH_ALIGN(pkt_gcli[p]);
+        if (hdr_Rl && (sig_bytes + gcli_bytes > p_info->packet_size_gcli_raw_bytes[p])) {
+            precinct->packet_methods_raw[p] = 1;
+            precinct->packet_size_significance_bytes[p] = 0;
+            precinct->packet_size_gcli_bytes[p] = p_info->packet_size_gcli_raw_bytes[p];
+        }
+        else {
+            precinct->packet_methods_raw[p] = 0;
+            precinct->packet_size_significance_bytes[p] = sig_bytes;
+            precinct->packet_size_gcli_bytes[p] = gcli_bytes;
+        }
+    }
+
+    precinct->rc_hint_q = (uint8_t)best_q;
+    precinct->rc_hint_valid = 1;
+    *out_quantization = (uint8_t)best_q;
+    *out_refinement = best_r;
+    *out_data_bytes = total_bytes;
+    assert(total_bytes <= budget_bytes);
+    return SvtJxsErrorNone;
+}
+#endif /* LUT_GC_SERIAL_SUMMATION && LUT_SIGNIFICANE && LUT_SIGNIFICANE_SERIAL_SUMMATION */
+
 static SvtJxsErrorType_t rate_control_find_best_quantization_refinement_binary_search(
     svt_jpeg_xs_encoder_common_t *enc_common, uint32_t budget_bytes, precinct_enc_t *precinct, uint8_t *out_quantization,
     uint8_t *out_refinement, uint32_t *out_data_bytes, VerticalPredictionMode coding_vertical_prediction_mode,
     SignHandlingStrategy coding_signs_handling) {
+#if LUT_GC_SERIAL_SUMMATION && LUT_SIGNIFICANE && LUT_SIGNIFICANE_SERIAL_SUMMATION
+    if (coding_vertical_prediction_mode == METHOD_PRED_DISABLE && coding_signs_handling == SIGN_HANDLING_STRATEGY_OFF) {
+        return rate_control_find_best_qr_fast(
+            enc_common, budget_bytes, precinct, out_quantization, out_refinement, out_data_bytes);
+    }
+#endif
     SvtJxsErrorType_t ret = rate_control_find_best_quantization_binary_search(
         enc_common, budget_bytes, precinct, out_quantization, coding_vertical_prediction_mode, coding_signs_handling);
     if (ret) {

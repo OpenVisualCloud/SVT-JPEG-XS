@@ -7,6 +7,7 @@
 #include "random.h"
 #include "RateControl.h"
 #include "PackPrecinct.h"
+#include "Quant.h"
 #include "SvtUtility.h"
 #include "encoder_dsp_rtcd.h"
 #include "common_dsp_rtcd.h"
@@ -545,6 +546,106 @@ TEST(pack_data_groups, AVX512_GFNI) {
     }
     pack_data_groups_test(pack_data_groups_avx512_gfni);
     pack_data_groups_test(pack_data_groups_avx512_gfni, true);
+}
+
+typedef void (*pack_data_groups_dz_fn)(bitstream_writer_t* bitstream, uint16_t* buf_16bit, uint8_t* gclis, uint32_t groups,
+                                       uint8_t gtli);
+
+static void pack_data_groups_deadzone_test(pack_data_groups_dz_fn pack_cmp, bool tight = false) {
+    svt_jxs_test_tool::SVTRandom* rnd = new svt_jxs_test_tool::SVTRandom(32, false);
+
+    uint16_t* buf = (uint16_t*)malloc(PACK_GROUPS_MAX_GROUPS * GROUP_SIZE * sizeof(uint16_t));
+    uint16_t* qbuf = (uint16_t*)malloc(PACK_GROUPS_MAX_GROUPS * GROUP_SIZE * sizeof(uint16_t));
+    uint8_t* gclis = (uint8_t*)malloc(PACK_GROUPS_MAX_GROUPS);
+    uint8_t* mem_ref = (uint8_t*)malloc(PACK_GROUPS_BUF_SIZE);
+    uint8_t* mem_cmp = (uint8_t*)malloc(PACK_GROUPS_BUF_SIZE);
+    ASSERT_TRUE(buf != NULL && qbuf != NULL && gclis != NULL && mem_ref != NULL && mem_cmp != NULL);
+
+    for (uint32_t groups = 0; groups <= PACK_GROUPS_MAX_GROUPS; groups++) {
+        for (uint32_t test_num = 0; test_num < 20; test_num++) {
+            const uint8_t gtli = (uint8_t)(rnd->Rand8() % (TRUNCATION_MAX + 1));
+            for (uint32_t g = 0; g < groups; g++) {
+                const uint8_t gcli = (uint8_t)(rnd->Rand8() % (TRUNCATION_MAX + 1));
+                gclis[g] = gcli;
+                const uint16_t mag_mask = gcli ? (uint16_t)((1u << gcli) - 1u) : 0u;
+                for (uint32_t k = 0; k < GROUP_SIZE; k++) {
+                    const uint16_t raw = (uint16_t)rnd->Rand16();
+                    const uint16_t mag = (uint16_t)(raw & mag_mask);
+                    /* Occasionally emit -0 (BITSTREAM_MASK_SIGN with mag == 0) to verify sign clearing. */
+                    buf[g * GROUP_SIZE + k] = (uint16_t)(mag | ((mag || (test_num == 0 && k == 0)) ? (raw & BITSTREAM_MASK_SIGN) : 0u));
+                }
+            }
+            if (groups) {
+                memcpy(qbuf, buf, groups * GROUP_SIZE * sizeof(uint16_t));
+                if (gtli) {
+                    quantization_c(qbuf, groups * GROUP_SIZE, gclis, GROUP_SIZE, gtli, QUANT_TYPE_DEADZONE);
+                }
+            }
+
+            bitstream_writer_t ref, cmp;
+            bitstream_writer_init(&ref, mem_ref, PACK_GROUPS_BUF_SIZE);
+            memset(mem_ref, 0, PACK_GROUPS_BUF_SIZE);
+            const uint8_t start_bits_used = (uint8_t)(rnd->Rand8() % 2 ? 4 : 0);
+            ref.bits_used = start_bits_used;
+            pack_data_groups_ref(&ref, qbuf, gclis, groups, gtli, 0);
+
+            const uint32_t needed = ref.offset + (ref.bits_used ? 1 : 0);
+            const uint32_t cmp_size = tight ? MAX(needed + (uint32_t)(rnd->Rand8() % 8), 1u) : PACK_GROUPS_BUF_SIZE;
+            bitstream_writer_init(&cmp, mem_cmp, cmp_size);
+            memset(mem_cmp, 0, PACK_GROUPS_BUF_SIZE);
+            cmp.bits_used = start_bits_used;
+            pack_cmp(&cmp, buf, gclis, groups, gtli);
+
+            ASSERT_EQ(ref.offset, cmp.offset);
+            ASSERT_EQ(ref.bits_used, cmp.bits_used);
+            ASSERT_EQ(memcmp(mem_ref, mem_cmp, PACK_GROUPS_BUF_SIZE), 0);
+        }
+    }
+
+    free(buf);
+    free(qbuf);
+    free(gclis);
+    free(mem_ref);
+    free(mem_cmp);
+    delete rnd;
+}
+
+TEST(pack_data_groups_deadzone, AVX2_BMI2) {
+    const CPU_FLAGS required = CPU_FLAGS_AVX2 | CPU_FLAGS_BMI2;
+    if ((get_cpu_flags() & required) != required) {
+        GTEST_SKIP();
+    }
+    pack_data_groups_deadzone_test(pack_data_groups_deadzone_avx2_bmi2);
+    pack_data_groups_deadzone_test(pack_data_groups_deadzone_avx2_bmi2, true);
+}
+
+TEST(pack_data_groups_deadzone, AVX512) {
+    const CPU_FLAGS required = CPU_FLAGS_AVX512F | CPU_FLAGS_AVX512BW | CPU_FLAGS_AVX512CD | CPU_FLAGS_AVX512DQ |
+        CPU_FLAGS_AVX512VL | CPU_FLAGS_BMI2 | CPU_FLAGS_POPCNT;
+    if ((get_cpu_flags() & required) != required) {
+        GTEST_SKIP();
+    }
+    pack_data_groups_deadzone_test(pack_data_groups_deadzone_avx512);
+    pack_data_groups_deadzone_test(pack_data_groups_deadzone_avx512, true);
+}
+
+TEST(pack_data_groups_deadzone, AVX2_GFNI) {
+    const CPU_FLAGS required = CPU_FLAGS_AVX2 | CPU_FLAGS_BMI2;
+    if ((get_cpu_flags() & required) != required || !host_has_gfni()) {
+        GTEST_SKIP();
+    }
+    pack_data_groups_deadzone_test(pack_data_groups_deadzone_avx2_gfni);
+    pack_data_groups_deadzone_test(pack_data_groups_deadzone_avx2_gfni, true);
+}
+
+TEST(pack_data_groups_deadzone, AVX512_GFNI) {
+    const CPU_FLAGS required = CPU_FLAGS_AVX512F | CPU_FLAGS_AVX512BW | CPU_FLAGS_AVX512CD | CPU_FLAGS_AVX512DQ |
+        CPU_FLAGS_AVX512VL | CPU_FLAGS_BMI2 | CPU_FLAGS_POPCNT;
+    if ((get_cpu_flags() & required) != required || !host_has_gfni()) {
+        GTEST_SKIP();
+    }
+    pack_data_groups_deadzone_test(pack_data_groups_deadzone_avx512_gfni);
+    pack_data_groups_deadzone_test(pack_data_groups_deadzone_avx512_gfni, true);
 }
 #endif /* ARCH_X86_64 */
 

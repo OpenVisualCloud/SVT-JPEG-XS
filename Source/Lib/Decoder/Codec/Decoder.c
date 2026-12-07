@@ -353,6 +353,16 @@ svt_jpeg_xs_decoder_instance_t* svt_jpeg_xs_dec_instance_alloc(svt_jpeg_xs_decod
         ret |= 1;
     }
 
+    SVT_NO_THROW_CALLOC(ctx->precinct_band_nz_mask, (size_t)pi->precincts_line_num * MAX_COMPONENTS_NUM, sizeof(uint64_t));
+    if (!ctx->precinct_band_nz_mask) {
+        ret |= 1;
+    }
+    else {
+        /* Conservative default (all non-zero) so direct callers of svt_jpeg_xs_decode_final() that
+         * populate coeff_buff_ptr_16bit without calling svt_jpeg_xs_decode_slice() never skip HF bands. */
+        memset(ctx->precinct_band_nz_mask, 0xFF, (size_t)pi->precincts_line_num * MAX_COMPONENTS_NUM * sizeof(uint64_t));
+    }
+
     if (pi->slice_num > 1) {
         SVT_NO_THROW_CALLOC(ctx->sync_boundary_arrivals, pi->slice_num - 1, sizeof(uint32_t));
         if (!ctx->sync_boundary_arrivals) {
@@ -388,6 +398,7 @@ void svt_jpeg_xs_dec_instance_free(svt_jpeg_xs_decoder_instance_t* ctx) {
     SVT_FREE(ctx->rct_tmp_buffer);
 
     SVT_FREE(ctx->slices_decoded);
+    SVT_FREE(ctx->precinct_band_nz_mask);
     SVT_FREE(ctx->sync_boundary_arrivals);
     SVT_FREE(ctx->frame_bitstream_ptr);
     SVT_FREE(ctx);
@@ -546,10 +557,21 @@ void decoder_get_precinct_bands_pointers(const pi_t* pi, svt_jpeg_xs_decoder_ins
     }
 }
 
+static INLINE uint64_t decoder_get_precinct_nz_mask(const svt_jpeg_xs_decoder_instance_t* ctx, uint32_t c,
+                                                    uint32_t precinct_line_idx) {
+    /* Fused V2 RCT reads tmp HF ring buffers unconditionally; disable zero-skip in RCT mode. */
+    if (ctx->dec_common->joint_output_lines && !ctx->dec_common->output_v210) {
+        return ~(uint64_t)0;
+    }
+    return ctx->precinct_band_nz_mask[(size_t)precinct_line_idx * MAX_COMPONENTS_NUM + c];
+}
+
 void transform_precinct_initialize(const pi_t* pi, svt_jpeg_xs_decoder_instance_t* ctx, uint32_t c, uint32_t precinct_line_idx,
                                    int32_t* precinct_components_tmp_buffer, int32_t* precinct_idwt_tmp_buffer, uint8_t shift) {
     int16_t* buff_in_prev_2[MAX_BANDS_PER_COMPONENT_NUM] = {0};
     int16_t* buff_in_prev_1[MAX_BANDS_PER_COMPONENT_NUM] = {0};
+    uint64_t nz_prev_2 = ~(uint64_t)0;
+    uint64_t nz_prev_1 = ~(uint64_t)0;
     uint32_t width = pi->components[c].width;
     transform_lines_t out_lines;
     memset(&out_lines, 0, sizeof(transform_lines_t));
@@ -566,18 +588,22 @@ void transform_precinct_initialize(const pi_t* pi, svt_jpeg_xs_decoder_instance_
 
     if (precinct_line_idx > 1) {
         decoder_get_precinct_bands_pointers(pi, ctx, buff_in_prev_2, c, (precinct_line_idx - 2));
+        nz_prev_2 = decoder_get_precinct_nz_mask(ctx, c, precinct_line_idx - 2);
     }
     if (precinct_line_idx > 0) {
         decoder_get_precinct_bands_pointers(pi, ctx, buff_in_prev_1, c, (precinct_line_idx - 1));
+        nz_prev_1 = decoder_get_precinct_nz_mask(ctx, c, precinct_line_idx - 1);
     }
 
-    new_transform_component_line_recalc(&pi->components[c],
-                                        buff_in_prev_2,
-                                        buff_in_prev_1,
-                                        out_lines.buffer_out,
-                                        precinct_line_idx,
-                                        precinct_idwt_tmp_buffer,
-                                        shift);
+    new_transform_component_line_recalc_masked(&pi->components[c],
+                                               buff_in_prev_2,
+                                               buff_in_prev_1,
+                                               out_lines.buffer_out,
+                                               precinct_line_idx,
+                                               precinct_idwt_tmp_buffer,
+                                               shift,
+                                               nz_prev_2,
+                                               nz_prev_1);
 }
 
 /* Inverse wavelet transform of one precinct of component c. The finished lines are
@@ -614,18 +640,23 @@ static void transform_precinct_idwt(const pi_t* pi, svt_jpeg_xs_decoder_instance
     }
 
     decoder_get_precinct_bands_pointers(pi, ctx, buff_in, c, precinct_line_idx);
+    const uint64_t nz_cur = decoder_get_precinct_nz_mask(ctx, c, precinct_line_idx);
+    uint64_t nz_prev = ~(uint64_t)0;
     if (precinct_line_idx > 0) {
         decoder_get_precinct_bands_pointers(pi, ctx, buff_in_prev, c, precinct_line_idx - 1);
+        nz_prev = decoder_get_precinct_nz_mask(ctx, c, precinct_line_idx - 1);
     }
 
-    new_transform_component_line(&pi->components[c],
-                                 buff_in,
-                                 buff_in_prev,
-                                 &out_lines,
-                                 precinct_line_idx,
-                                 precinct_idwt_tmp_buffer,
-                                 pi->precincts_line_num,
-                                 shift);
+    new_transform_component_line_masked(&pi->components[c],
+                                        buff_in,
+                                        buff_in_prev,
+                                        &out_lines,
+                                        precinct_line_idx,
+                                        precinct_idwt_tmp_buffer,
+                                        pi->precincts_line_num,
+                                        shift,
+                                        nz_cur,
+                                        nz_prev);
     *out_lines_ptr = out_lines;
 }
 
@@ -719,15 +750,19 @@ void transform_precinct(const pi_t* pi, svt_jpeg_xs_decoder_instance_t* ctx, uin
             .bit_depth = ctx->dec_common->picture_header_const.hdr_bit_depth[0],
             .msb_aligned = ctx->dec_common->output_bit_depth_msb_aligned,
         };
-        new_transform_component_line_output(&pi->components[c],
-                                            buff_in,
-                                            buff_in_prev,
-                                            &out_lines,
-                                            precinct_line_idx,
-                                            precinct_idwt_tmp_buffer,
-                                            pi->precincts_line_num,
-                                            shift,
-                                            &out_cfg);
+        const uint64_t nz_cur = decoder_get_precinct_nz_mask(ctx, c, precinct_line_idx);
+        const uint64_t nz_prev = decoder_get_precinct_nz_mask(ctx, c, precinct_line_idx - 1);
+        new_transform_component_line_output_masked(&pi->components[c],
+                                                   buff_in,
+                                                   buff_in_prev,
+                                                   &out_lines,
+                                                   precinct_line_idx,
+                                                   precinct_idwt_tmp_buffer,
+                                                   pi->precincts_line_num,
+                                                   shift,
+                                                   &out_cfg,
+                                                   nz_cur,
+                                                   nz_prev);
         return;
     }
     transform_lines_t out_lines;
@@ -973,6 +1008,7 @@ SvtJxsErrorType_t svt_jpeg_xs_decode_slice(svt_jpeg_xs_decoder_instance_t* ctx, 
 
     for (uint32_t line = 0; line < lines_per_slice; line++) {
         const uint32_t precinct_line_idx = slice * pi->precincts_per_slice + line;
+        uint64_t line_nz_mask[MAX_COMPONENTS_NUM] = {0};
         for (uint32_t column = 0; column < pi->precincts_col_num; column++) {
             precinct_t* precinct = thread_ctx->precincts_top[pi->precincts_col_num];
             precinct_t* precincts_top = NULL;
@@ -1016,11 +1052,17 @@ SvtJxsErrorType_t svt_jpeg_xs_decode_slice(svt_jpeg_xs_decoder_instance_t* ctx, 
                   unpack_data_dequant_inv_sign != NULL)) {
                 inv_precinct_calculate_data(precinct, pi, picture_header_dynamic->hdr_Qpih);
             }
+            for (uint32_t c = 0; c < pi->comps_num; c++) {
+                line_nz_mask[c] |= precinct->band_nz_mask[c];
+            }
 
             //Swap pointers in precincts_top
             thread_ctx->precincts_top[pi->precincts_col_num] = thread_ctx->precincts_top[column];
             thread_ctx->precincts_top[column] = precinct;
         }
+        memcpy(&ctx->precinct_band_nz_mask[(size_t)precinct_line_idx * MAX_COMPONENTS_NUM],
+               line_nz_mask,
+               sizeof(uint64_t) * pi->comps_num);
 
         //Once the 2nd line is unpacked (the only line of a 1-line last slice) this slice's side of the
         //boundary with the previous slice is done; if that slice is done as well, compute the boundary here.

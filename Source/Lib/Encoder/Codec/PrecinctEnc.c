@@ -12,9 +12,30 @@ void precinct_enc_init(struct PictureControlSet* pcs_ptr, pi_t* pi, uint32_t pre
     svt_jpeg_xs_encoder_common_t* enc_common = pcs_ptr->enc_common;
     pi_enc_t* pi_enc = &enc_common->pi_enc;
     precinct_info_t* p_info = &pi->p_info[type];
+    const uint8_t can_reuse_ptrs = (out_precinct->p_info == p_info) &&
+        (enc_common->cpu_profile == CPU_PROFILE_LOW_LATENCY || pi->decom_v == 0);
     out_precinct->precinct_top = precinct_top;
     out_precinct->p_info = p_info;
     out_precinct->prec_idx = prec_idx;
+
+    if (can_reuse_ptrs) {
+        for (uint32_t c = 0; c < pi->comps_num; ++c) {
+            const uint32_t bands_num = pi->components[c].bands_num;
+            for (uint32_t b = 0; b < bands_num; ++b) {
+                struct band_data_enc* band = &out_precinct->bands[c][b];
+                band->gtli = UINT8_MAX;
+                for (uint32_t i = 0; i < RC_BAND_CACHE_SIZE; ++i) {
+                    band->cache_buffers[i].gtli_rc_last_calculated = UINT8_MAX;
+                }
+                band->cache_index = 0;
+                band->cache_actual = &band->cache_buffers[0];
+            }
+        }
+        out_precinct->need_recalculate_next_precinct = 0;
+        out_precinct->pack_signs_handling_fast_retrieve_bytes = 0;
+        out_precinct->pack_signs_handling_cut_precing = 0;
+        return;
+    }
 
     for (uint32_t c = 0; c < pi->comps_num; ++c) {
         for (uint32_t b = 0; b < pi->components[c].bands_num; ++b) {

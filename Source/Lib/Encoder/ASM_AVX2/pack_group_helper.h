@@ -172,23 +172,38 @@ TARGET_BMI2 static INLINE uint64_t pack_group_planes_pdep(const uint16_t* buf) {
 }
 
 /* The nibbles of one non-empty group, right aligned, the sign nibble first when emit_signs is
- * set; *count receives their number. */
-TARGET_BMI2 static INLINE uint64_t pack_group_word_pdep(const uint16_t* buf, uint8_t gcli, uint8_t gtli, const int emit_signs,
-                                                        uint32_t* count) {
+ * set; *count receives their number. When deadzone_quant is set and gtli > 0, clears the sign
+ * bit of any coefficient whose quantized magnitude ((coeff & 0x7FFF) >> gtli) is zero. */
+TARGET_BMI2 static INLINE uint64_t pack_group_word_pdep_impl(const uint16_t* buf, uint8_t gcli, uint8_t gtli,
+                                                             const int emit_signs, const int deadzone_quant, uint32_t* count) {
     const uint64_t all = pack_group_planes_pdep(buf);
     const uint32_t planes = (uint32_t)gcli - gtli;
     uint64_t word = (all >> (4 * gtli)) & (((uint64_t)1 << (4 * planes)) - 1);
     *count = planes;
     if (emit_signs) {
         /* the sign is bit 15, that is the top nibble of all */
-        word |= (all >> 60) << (4 * planes);
+        uint64_t sign_nib = all >> 60;
+        if (deadzone_quant && gtli) {
+            uint64_t nz = word | (word >> 32);
+            nz |= nz >> 16;
+            nz |= nz >> 8;
+            nz |= nz >> 4;
+            sign_nib &= nz;
+        }
+        word |= sign_nib << (4 * planes);
         *count = planes + 1;
     }
     return word;
 }
 
-TARGET_BMI2 static INLINE void pack_groups_masked_pdep(nib_writer_t* writer, const uint16_t* buf_16bit, const uint8_t* gclis,
-                                                       uint32_t groups, uint8_t gtli, const int emit_signs) {
+TARGET_BMI2 static INLINE uint64_t pack_group_word_pdep(const uint16_t* buf, uint8_t gcli, uint8_t gtli, const int emit_signs,
+                                                        uint32_t* count) {
+    return pack_group_word_pdep_impl(buf, gcli, gtli, emit_signs, 0, count);
+}
+
+TARGET_BMI2 static INLINE void pack_groups_masked_pdep_impl(nib_writer_t* writer, const uint16_t* buf_16bit, const uint8_t* gclis,
+                                                            uint32_t groups, uint8_t gtli, const int emit_signs,
+                                                            const int deadzone_quant) {
     /* A local copy of the writer, see pack_groups_masked() */
     nib_writer_t local = *writer;
     nib_writer_t* const w = &local;
@@ -199,12 +214,17 @@ TARGET_BMI2 static INLINE void pack_groups_masked_pdep(nib_writer_t* writer, con
             const uint32_t group = base + svt_first_set_bit(todo);
             todo &= todo - 1;
             uint32_t count;
-            const uint64_t word = pack_group_word_pdep(
-                buf_16bit + (size_t)group * GROUP_SIZE, gclis[group], gtli, emit_signs, &count);
+            const uint64_t word = pack_group_word_pdep_impl(
+                buf_16bit + (size_t)group * GROUP_SIZE, gclis[group], gtli, emit_signs, deadzone_quant, &count);
             nibw_put_group(w, word, count);
         }
     }
     *writer = local;
+}
+
+TARGET_BMI2 static INLINE void pack_groups_masked_pdep(nib_writer_t* writer, const uint16_t* buf_16bit, const uint8_t* gclis,
+                                                       uint32_t groups, uint8_t gtli, const int emit_signs) {
+    pack_groups_masked_pdep_impl(writer, buf_16bit, gclis, groups, gtli, emit_signs, 0);
 }
 
 /* Worst case of a line of groups: sixteen nibbles each, fifteen planes and a sign. */
@@ -224,9 +244,9 @@ static INLINE void fbw_put_group(fast_bit_writer_t* w, uint64_t word, uint32_t l
 
 /* pack_groups_masked_pdep() through the branchless writer (see fast_bit_writer_t). The caller
  * checks fbw_fits() with PACK_GROUP_MAX_BYTES first. */
-TARGET_BMI2 static INLINE void pack_groups_masked_pdep_fast(bitstream_writer_t* bitstream, const uint16_t* buf_16bit,
-                                                            const uint8_t* gclis, uint32_t groups, uint8_t gtli,
-                                                            const int emit_signs) {
+TARGET_BMI2 static INLINE void pack_groups_masked_pdep_fast_impl(bitstream_writer_t* bitstream, const uint16_t* buf_16bit,
+                                                                 const uint8_t* gclis, uint32_t groups, uint8_t gtli,
+                                                                 const int emit_signs, const int deadzone_quant) {
     fast_bit_writer_t local;
     fbw_init(&local, bitstream);
     fast_bit_writer_t* const w = &local;
@@ -237,12 +257,18 @@ TARGET_BMI2 static INLINE void pack_groups_masked_pdep_fast(bitstream_writer_t* 
             const uint32_t group = base + svt_first_set_bit(todo);
             todo &= todo - 1;
             uint32_t count;
-            const uint64_t word = pack_group_word_pdep(
-                buf_16bit + (size_t)group * GROUP_SIZE, gclis[group], gtli, emit_signs, &count);
+            const uint64_t word = pack_group_word_pdep_impl(
+                buf_16bit + (size_t)group * GROUP_SIZE, gclis[group], gtli, emit_signs, deadzone_quant, &count);
             fbw_put_group(w, word, 4 * count);
         }
     }
     fbw_finish(w, bitstream);
+}
+
+TARGET_BMI2 static INLINE void pack_groups_masked_pdep_fast(bitstream_writer_t* bitstream, const uint16_t* buf_16bit,
+                                                            const uint8_t* gclis, uint32_t groups, uint8_t gtli,
+                                                            const int emit_signs) {
+    pack_groups_masked_pdep_fast_impl(bitstream, buf_16bit, gclis, groups, gtli, emit_signs, 0);
 }
 
 /* The guarded nibble-writer path, for lines whose worst case does not fit the buffer. */
@@ -257,6 +283,14 @@ TARGET_BMI2 static INLINE void pack_data_groups_pdep_guarded(bitstream_writer_t*
     else {
         pack_groups_masked_pdep(&w, buf_16bit, gclis, groups, gtli, 0);
     }
+    nibw_finish(&w, bitstream);
+}
+
+TARGET_BMI2 static INLINE void pack_data_groups_pdep_deadzone_guarded(bitstream_writer_t* bitstream, const uint16_t* buf_16bit,
+                                                                      const uint8_t* gclis, uint32_t groups, uint8_t gtli) {
+    nib_writer_t w;
+    nibw_init(&w, bitstream);
+    pack_groups_masked_pdep_impl(&w, buf_16bit, gclis, groups, gtli, 1, 1);
     nibw_finish(&w, bitstream);
 }
 

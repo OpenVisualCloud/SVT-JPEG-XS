@@ -16,6 +16,7 @@
 #include "PackStageProcess.h"
 #include "SvtUtility.h"
 #include "common_dsp_rtcd.h"
+#include "encoder_dsp_rtcd.h"
 #include "QuantStageProcess.h"
 #include "PreRcStageProcess.h"
 #include "RateControl.h"
@@ -335,13 +336,18 @@ static SvtJxsErrorType_t process_precinct(PictureControlSet* pcs_ptr, svt_jpeg_x
         return error;
     }
 
-    precinct_quantization(pcs_ptr, pi, precinct);
+    const uint8_t fuse_deadzone_quant = (enc_common->picture_header_dynamic.hdr_Qpih == QUANT_TYPE_DEADZONE &&
+                                         enc_common->coding_signs_handling == SIGN_HANDLING_STRATEGY_OFF &&
+                                         pack_data_groups_deadzone != NULL);
+    if (!fuse_deadzone_quant) {
+        precinct_quantization(pcs_ptr, pi, precinct);
+    }
 
     if (prec_idx_in_slice == 0) {
         write_slice_header(bitstream, slice_idx);
     }
 
-    error = pack_precinct(bitstream, pi, precinct, enc_common->coding_signs_handling);
+    error = pack_precinct(bitstream, pi, precinct, enc_common->coding_signs_handling, fuse_deadzone_quant);
 
     if (enc_common->rate_control_mode == RC_CBR_PER_PRECINCT_MOVE_PADDING) {
         if (enc_common->coding_signs_handling == SIGN_HANDLING_STRATEGY_FAST) {
@@ -532,6 +538,9 @@ static SvtJxsErrorType_t process_slice(PictureControlSet* pcs_ptr, svt_jpeg_xs_e
     uint32_t budget_padding_left_bytes = 0; /*Move padding budget between precincts.*/
     for (uint32_t i = 0; i < prec_num; i++) {
         precinct = &precincts[i];
+        /* Seed warm-start Q deterministically from slice RC (no cross-slice worker state). */
+        precinct->rc_hint_q = (uint8_t)precinct->pack_quantization;
+        precinct->rc_hint_valid = 1;
         /*Recalculate Precinct for budget*/
         //TODO: Can optimize by use precalculated: precinct->pack_quantization in rate_control_find_best_refinement_binary_search()
         error = rate_control_precinct(pcs_ptr,
@@ -565,8 +574,13 @@ static SvtJxsErrorType_t process_slice(PictureControlSet* pcs_ptr, svt_jpeg_xs_e
                precincts[i].pack_total_bytes);
 #endif
 
-        precinct_quantization(pcs_ptr, pi, &precincts[i]);
-        error = pack_precinct(bitstream, pi, &precincts[i], enc_common->coding_signs_handling);
+        const uint8_t fuse_deadzone_quant = (enc_common->picture_header_dynamic.hdr_Qpih == QUANT_TYPE_DEADZONE &&
+                                             enc_common->coding_signs_handling == SIGN_HANDLING_STRATEGY_OFF &&
+                                             pack_data_groups_deadzone != NULL);
+        if (!fuse_deadzone_quant) {
+            precinct_quantization(pcs_ptr, pi, &precincts[i]);
+        }
+        error = pack_precinct(bitstream, pi, &precincts[i], enc_common->coding_signs_handling, fuse_deadzone_quant);
         if (error) {
 #ifndef NDEBUG
             SVT_ERROR("Error pack  precinct: %i\n", prec_first_idx + i);
@@ -661,6 +675,7 @@ void* pack_stage_kernel(void* input_ptr) {
                 uint8_t precinct_index = 0;
                 if (enc_common->coding_vertical_prediction_mode == METHOD_PRED_DISABLE) {
                     precinct = &precincts[precinct_index];
+                    precinct->rc_hint_valid = 0;
                 }
 
                 uint32_t first_budget_per_prec_bytes = min_budget_per_prec_bytes;

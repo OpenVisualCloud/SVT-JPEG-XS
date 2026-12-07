@@ -286,8 +286,10 @@ bit-plane transpose:
 - AVX2 + BMI2 + POPCNT (`unpack_data_avx2_bmi2()`): spreads each active group with 4 GPR `PEXT` instructions; on hosts
   with GFNI (`unpack_data_avx2_gfni()`), dense 32-group chunks use branchless 256-bit VEX `VGF2P8AFFINEQB` 4-group
   bit-transposes while sparse chunks fall back to `PEXT`.
-- AVX-512 + BMI2 + POPCNT + GFNI (`unpack_data_avx512_gfni()`): gathers and transposes up to 8 groups per step with
-  512-bit `VGF2P8AFFINEQB` when at least 3 of 8 groups are active, falling back to `PEXT` on sparse blocks.
+- AVX-512 + BMI2 + POPCNT + GFNI + AVX512_VBMI/VBMI2 (`unpack_data_avx512_gfni()`): computes 8-group nibble offsets via
+  a 128-bit `VPSLLDQ` prefix sum, extracts and byte-swaps all 8 groups from a single 64-byte load via `VPERMB` (falling
+  back to `VPGATHERDQ` on wide or buffer-tail chunks), and transposes with 512-bit `VGF2P8AFFINEQB` when at least 2 of 8
+  groups are active, falling back to `PEXT` on sparser blocks. Gated on `host_has_gfni() && host_has_avx512_vbmi2()`.
 
 When signs are coded inline with the data (`Fs = 0`) and deadzone quantization is active (`Qpih = 0`), `unpack_precinct()`
 dispatches the fused `unpack_data_dequant_inv_sign()` kernel (`*_avx512_gfni`, `*_avx2_gfni`, or `*_avx2_bmi2`), performing
@@ -308,6 +310,14 @@ The frame coefficient buffer (`coeff_buff_ptr_16bit`) and the IDWT line buffers 
 of each band in a precinct line is padded to a multiple of 64 bytes (`band_coeff_size_get()`), so every band starts on a
 cache line and the 512-bit loads and stores of the IDWT kernels do not straddle cache lines more often than the band
 width makes them.
+
+During `unpack_precinct()`, a per-component 64-bit non-zero bitmask (`band_nz_mask`, bit `4 * band + line_idx`) is
+recorded at zero extra cost from whether data bits were consumed for each band line, and aggregated per precinct line
+into `precinct_band_nz_mask` (default-initialized to all-ones). On non-RCT paths, `DwtDecoder.c` (`*_masked` entry
+points) uses these masks to skip `idwt_horizontal_line_lf16_hf16` when both LH and HH lines are all-zero and passes
+`NULL` HF pointers into `idwt_horizontal_line_lf32_hf16`, `idwt_vertical_line`, `idwt_vertical_line_output_*`, and the
+fused `idwt_horiz_lf32_hf16_vert_output_*` kernels so C, NEON, AVX2, and AVX-512 take specialized zero-HF fast paths
+(100% bit-exact). Fused V2 RCT mode passes `~0ULL` to keep its HF ring buffers unconditionally populated.
 
 ### MCT [Multiple component transformations]
 

@@ -272,6 +272,13 @@ Then best refinement is searched based on the best quantization value selected.
 
 GTLI is calculated from precinct quantization, precinct refinement and band priority defined by the weight table.
 
+When vertical prediction and sign sub-packet coding are disabled, `rate_control_find_best_qr_fast()` accelerates the
+search using precomputed priority-sorted band/packet tables (`PiEnc.c`), a per-slice warm-start quantization probe
+(`rc_hint_q`, reset per slice for thread-count determinism), and O(1) incremental per-packet byte updates during
+refinement, committing only the winning `(Q, R)` state once into the precinct. In the Low Latency profile (and
+`decom_v == 0`), `precinct_enc_init()` also reuses unchanged band/line pointers across consecutive precincts with the
+same `p_info`.
+
 When lossless coding is enabled (lossless_enable, signalled as Fq=0 with Bw equal to the input bit depth), the budget search
 is bypassed: GTLI is forced to 0 for every band, so no coefficient bits are truncated, quantization becomes a no-op and no
 padding is added. Each precinct is coded at its real size, so the frame size is data-dependent; each slice is packed into
@@ -282,7 +289,10 @@ is released. See [Lossless Coding](#lossless-coding) for the configuration rules
 ### Precinct Quantization
 
 To further reduce the bitstream size, quantization is applied. It uses GTLI to quantize precincts coefficients.
-Quantization type in JPEG XS can be deadzone or uniform.
+Quantization type in JPEG XS can be deadzone or uniform. When deadzone quantization is active with inline signs
+(`coding_signs_handling == SIGN_HANDLING_STRATEGY_OFF`) and a fused `pack_data_groups_deadzone` kernel is available
+(x86-64 BMI2 / GFNI), the separate `quantization()` pass is skipped and deadzone sign-clearing (`mag & dz_mask`) is
+applied on the fly during group packing.
 
 ### Precinct Pack
 
@@ -324,7 +334,9 @@ nibble j holds bit j of the 4 coefficients, the first one in the top bit.
   than 4, with `PDEP`.
 
 `CPU_FLAGS` has no bit for GFNI, so the encoder RTCD asks the host directly (`host_has_gfni()`). The worst case of a line
-is 8 bytes per group (`PACK_GROUP_MAX_BYTES`).
+is 8 bytes per group (`PACK_GROUP_MAX_BYTES`). Dedicated `pack_data_groups_deadzone_*` variants (`AVX2_BMI2`,
+`AVX2_GFNI`, `AVX512`, `AVX512_GFNI`) fuse deadzone quantization directly into the group-packing pass so the separate
+precinct quantization loop is skipped on lossy deadzone streams without sign sub-packets.
 
 ### Coding Tools
 

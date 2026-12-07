@@ -94,6 +94,8 @@ RTCD_EXTERN void (*transform_vertical_loop_lf_hf_hf_line_last_even)(uint32_t wid
                                                                     const int32_t* line_1);
 RTCD_EXTERN void (*pack_data_groups)(bitstream_writer_t* bitstream, uint16_t* buf_16bit, uint8_t* gclis, uint32_t groups,
                                      uint8_t gtli, uint8_t sign_flag);
+RTCD_EXTERN void (*pack_data_groups_deadzone)(bitstream_writer_t* bitstream, uint16_t* buf_16bit, uint8_t* gclis, uint32_t groups,
+                                              uint8_t gtli);
 
 RTCD_EXTERN void (*pack_raw_gclis_bytes)(const uint8_t* gclis, uint8_t* mem, uint32_t bytes);
 

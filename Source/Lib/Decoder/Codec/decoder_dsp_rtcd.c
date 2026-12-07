@@ -166,11 +166,11 @@ void setup_decoder_rtcd_internal(CPU_FLAGS flags) {
      * - AVX2 + BMI2 + POPCNT: replaces nibble-split-and-movemask with GPR BMI2 PEXT (4 instructions
      *   per group) plus L1-hot AVX2 dequant/inv_sign. When GFNI is also present, uses 256-bit VEX
      *   GFNI 4-group bit-transpose for dense blocks with BMI2 PEXT fallback for sparse blocks.
-     * - AVX-512 + BMI2 + POPCNT + GFNI: 512-bit 8-group GFNI bit-transpose with fused deadzone
-     *   dequantization and sign restoration.
-     * - AVX-512 + BMI2 + POPCNT without GFNI (e.g. Skylake-X / Cascade Lake): keeps the AVX-512
-     *   standalone unpack_data and uses the BMI2+AVX2 fused unpack+dequant kernel when deadzone
-     *   fusion applies.
+     * - AVX-512 + BMI2 + POPCNT + GFNI + AVX512_VBMI/VBMI2: 512-bit 8-group VPERMB + GFNI
+     *   bit-transpose with fused deadzone dequantization and sign restoration.
+     * - AVX-512 + BMI2 + POPCNT without GFNI+VBMI2 (e.g. Skylake-X / Cascade Lake): keeps the AVX-512
+     *   standalone unpack_data and uses the AVX2+GFNI or BMI2+AVX2 fused unpack+dequant kernel when
+     *   deadzone fusion applies.
      * Every extension is checked against host_flags (not only caller-requested flags) so older
      * callers still benefit safely on capable hardware while incapable hosts never execute them. */
     const CPU_FLAGS unpack_bmi2_req = CPU_FLAGS_BMI2 | CPU_FLAGS_POPCNT;
@@ -185,9 +185,12 @@ void setup_decoder_rtcd_internal(CPU_FLAGS flags) {
         }
     }
     if ((flags & CPU_FLAGS_AVX512F) && (host_flags & unpack_bmi2_req) == unpack_bmi2_req) {
-        if (host_has_gfni()) {
+        if (host_has_gfni() && host_has_avx512_vbmi2()) {
             unpack_data = unpack_data_avx512_gfni;
             unpack_data_dequant_inv_sign = unpack_data_dequant_inv_sign_avx512_gfni;
+        }
+        else if (host_has_gfni()) {
+            unpack_data_dequant_inv_sign = unpack_data_dequant_inv_sign_avx2_gfni;
         }
         else {
             unpack_data_dequant_inv_sign = unpack_data_dequant_inv_sign_avx2_bmi2;

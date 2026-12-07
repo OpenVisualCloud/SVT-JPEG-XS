@@ -33,6 +33,24 @@ void idwt_horizontal_line_lf16_hf16_c(const int16_t* in_lf, const int16_t* in_hf
 void idwt_horizontal_line_lf32_hf16_c(const int32_t* in_lf, const int16_t* in_hf, int32_t* out, uint32_t len, uint8_t shift) {
     assert((len >= 2) && "[idwt_c()] ERROR: Length is too small!");
 
+    if (!in_hf) {
+        out[0] = in_lf[0];
+        for (uint32_t i = 1; i < len - 2; i += 2) {
+            out[2] = in_lf[1];
+            out[1] = (out[0] + out[2]) >> 1;
+            in_lf++;
+            out += 2;
+        }
+        if (len & 1) {
+            out[2] = in_lf[1];
+            out[1] = (out[0] + out[2]) >> 1;
+        }
+        else {
+            out[1] = out[0];
+        }
+        return;
+    }
+
     /* UBSan fix: use LSHIFT32 to avoid UB when left-shifting negative wavelet coefficients. */
     out[0] = in_lf[0] - (((LSHIFT32(in_hf[0], shift)) + 1) >> 1);
 
@@ -250,6 +268,14 @@ void idwt_vertical_line_c(const int32_t* in_lf, const int32_t* in_hf0, const int
     int32_t* out_0 = out[0];
     int32_t* out_1 = out[1];
     int32_t* out_2 = out[2];
+    assert((in_hf0 == NULL) == (in_hf1 == NULL));
+    if (!in_hf0 && !in_hf1) {
+        for (uint32_t i = 0; i < len; i++) {
+            out_2[i] = in_lf[i];
+            out_1[i] = (out_0[i] + in_lf[i]) >> 1;
+        }
+        return;
+    }
     for (uint32_t i = 0; i < len; i++) {
         out_2[0] = in_lf[0] - ((in_hf0[0] + in_hf1[0] + 2) >> 2);
         out_1[0] = in_hf0[0] + ((out_0[0] + out_2[0]) >> 1);
@@ -293,6 +319,19 @@ void idwt_vertical_line_output_8bit_c(const int32_t* in_lf, const int32_t* in_hf
     const int32_t round = (int32_t)(((1u << bw) >> 1) + ((1u << dzeta) >> 1));
     const int32_t m = (1 << depth) - 1;
 
+    assert((in_hf0 == NULL) == (in_hf1 == NULL));
+    if (!in_hf0 && !in_hf1) {
+        for (uint32_t i = 0; i < len; i++) {
+            const int32_t even = in_lf[i];
+            const int32_t odd = (in_out0[i] + even) >> 1;
+            out2[i] = even;
+            int32_t vo = (odd + round) >> dzeta;
+            int32_t ve = (even + round) >> dzeta;
+            img_odd[i] = (uint8_t)(vo < 0 ? 0 : (vo > m ? m : vo));
+            img_even[i] = (uint8_t)(ve < 0 ? 0 : (ve > m ? m : ve));
+        }
+        return;
+    }
     for (uint32_t i = 0; i < len; i++) {
         const int32_t even = in_lf[i] - ((in_hf0[i] + in_hf1[i] + 2) >> 2);
         const int32_t odd = in_hf0[i] + ((in_out0[i] + even) >> 1);
@@ -312,6 +351,19 @@ void idwt_vertical_line_output_16bit_c(const int32_t* in_lf, const int32_t* in_h
     const int32_t m = (1 << depth) - 1;
     const uint32_t msb_shift = msb_aligned ? (16u - depth) : 0u;
 
+    assert((in_hf0 == NULL) == (in_hf1 == NULL));
+    if (!in_hf0 && !in_hf1) {
+        for (uint32_t i = 0; i < len; i++) {
+            const int32_t even = in_lf[i];
+            const int32_t odd = (in_out0[i] + even) >> 1;
+            out2[i] = even;
+            int32_t vo = (odd + round) >> dzeta;
+            int32_t ve = (even + round) >> dzeta;
+            img_odd[i] = (uint16_t)((uint32_t)(vo < 0 ? 0 : (vo > m ? m : vo)) << msb_shift);
+            img_even[i] = (uint16_t)((uint32_t)(ve < 0 ? 0 : (ve > m ? m : ve)) << msb_shift);
+        }
+        return;
+    }
     for (uint32_t i = 0; i < len; i++) {
         const int32_t even = in_lf[i] - ((in_hf0[i] + in_hf1[i] + 2) >> 2);
         const int32_t odd = in_hf0[i] + ((in_out0[i] + even) >> 1);

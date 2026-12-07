@@ -63,6 +63,41 @@ int pi_compute_encoder(pi_t* pi, pi_enc_t* pi_enc, uint8_t significance_flag, ui
         return ret;
     }
 
+    /* Precompute packet membership and priority-sorted band list for fast RC. */
+    assert(pi->packets_num < UINT8_MAX);
+    uint8_t pkt_map[MAX_COMPONENTS_NUM][MAX_BANDS_PER_COMPONENT_NUM][MAX_BAND_LINES];
+    memset(pkt_map, UINT8_MAX, sizeof(pkt_map));
+    for (uint32_t p = 0; p < pi->packets_num; ++p) {
+        const uint32_t line_idx = pi->packets[p].line_idx;
+        assert(line_idx < MAX_BAND_LINES);
+        for (uint32_t band_idx = pi->packets[p].band_start; band_idx < pi->packets[p].band_stop; ++band_idx) {
+            const uint32_t c = pi->global_band_info[band_idx].comp_id;
+            const uint32_t b = pi->global_band_info[band_idx].band_id;
+            assert(b != BAND_NOT_EXIST && c < MAX_COMPONENTS_NUM && b < MAX_BANDS_PER_COMPONENT_NUM);
+            pkt_map[c][b][line_idx] = (uint8_t)p;
+        }
+    }
+    uint32_t n_prio = 0;
+    for (uint32_t c = 0; c < pi->comps_num; ++c) {
+        for (uint32_t b = 0; b < pi->components[c].bands_num; ++b) {
+            pi_enc_prio_band_t entry;
+            entry.comp_id = (uint8_t)c;
+            entry.band_id = (uint8_t)b;
+            entry.gain = pi->components[c].bands[b].gain;
+            entry.priority = pi->components[c].bands[b].priority;
+            for (uint32_t l = 0; l < MAX_BAND_LINES; ++l) {
+                entry.pkt_idx[l] = pkt_map[c][b][l];
+            }
+            uint32_t pos = n_prio++;
+            while (pos > 0 && pi_enc->bands_by_priority[pos - 1].priority > entry.priority) {
+                pi_enc->bands_by_priority[pos] = pi_enc->bands_by_priority[pos - 1];
+                pos--;
+            }
+            pi_enc->bands_by_priority[pos] = entry;
+        }
+    }
+    pi_enc->bands_by_priority_num = n_prio;
+
     /*Calculate internal buffers for DWT in Encoder*/
     uint32_t offset;
     for (uint32_t c = 0; c < pi->comps_num; ++c) {
