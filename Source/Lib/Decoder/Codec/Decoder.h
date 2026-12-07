@@ -106,6 +106,8 @@ band_coeff_size_get() (Decoder.c), not of width * height_lines_num.
     void* coeff_buff_alloc; /* what was allocated for coeff_buff_ptr_16bit, see svt_jpeg_xs_dec_instance_alloc() */
     uint32_t precincts_line_coeff_size;
     uint32_t precincts_line_coeff_comp_offset[MAX_COMPONENTS_NUM];
+    /* Per (precinct_line_idx, comp) bitmask of non-zero unpacked band lines; bit (4*b + ypos). */
+    uint64_t* precinct_band_nz_mask;
 
     uint32_t sync_output_frame_idx;
     uint32_t sync_num_slices_to_receive;

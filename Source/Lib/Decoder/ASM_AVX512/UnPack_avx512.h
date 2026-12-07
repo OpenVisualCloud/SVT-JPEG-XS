@@ -22,12 +22,12 @@ void unpack_n_groups_nosign_avx512(uint8_t* gclis, uint8_t gtli, reader_short_t*
 SvtJxsErrorType_t unpack_data_avx512(bitstream_reader_t* bitstream, uint16_t* buf, uint32_t w, uint8_t* gclis,
                                      uint32_t group_size, uint8_t gtli, uint8_t sign_flag, uint8_t* leftover_signs_num,
                                      int32_t* precinct_bits_left);
-/* Needs GFNI, BMI2, and POPCNT on top of the AVX-512 tier, see host_has_gfni(). */
+/* Needs GFNI, AVX512_VBMI, BMI2, and POPCNT on top of the AVX-512 tier, see host_has_gfni() and host_has_avx512_vbmi2(). */
 SvtJxsErrorType_t unpack_data_avx512_gfni(bitstream_reader_t* bitstream, uint16_t* buf, uint32_t w, uint8_t* gclis,
                                           uint32_t group_size, uint8_t gtli, uint8_t sign_flag, uint8_t* leftover_signs_num,
                                           int32_t* precinct_bits_left);
 /* Fused unpack + deadzone dequant + inv_sign for Fs == 0, Qpih == DEADZONE.
- * Needs GFNI, BMI2, and POPCNT on top of the AVX-512 tier. */
+ * Needs GFNI, AVX512_VBMI, BMI2, and POPCNT on top of the AVX-512 tier. */
 SvtJxsErrorType_t unpack_data_dequant_inv_sign_avx512_gfni(bitstream_reader_t* bitstream, uint16_t* buf, uint32_t w,
                                                            uint8_t* gclis, uint32_t group_size, uint8_t gtli,
                                                            int32_t* precinct_bits_left);

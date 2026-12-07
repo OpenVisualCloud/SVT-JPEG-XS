@@ -615,11 +615,12 @@ SvtJxsErrorType_t unpack_pred_zero_gclis_significance(bitstream_reader_t* bitstr
      * take whole runs of them instead of a group at a time, and then moved to their groups
      * from the last one down, the others filled with gtli. A group never moves towards the
      * start of the line, so walking down never overwrites codes not yet moved. */
-    uint32_t count = 0;
+    uint32_t insig = 0;
     for (uint32_t group_idx = 0; group_idx < group_num; group_idx++) {
-        count += !significances[group_idx];
+        assert(significances[group_idx] <= 1);
+        insig += significances[group_idx];
     }
-    count *= SIGNIFICANCE_GROUP_SIZE;
+    uint32_t count = (group_num - insig) * SIGNIFICANCE_GROUP_SIZE;
     if (leftover && !significances[group_num]) {
         count += leftover;
     }
@@ -691,6 +692,7 @@ SvtJxsErrorType_t unpack_precinct(bitstream_reader_t* bitstream, precinct_t* pre
 
     // Equivalent to: Table C.10 - Computation of the truncation position
     precinct_compute_truncation_light(pi, prec, quantization, refinement);
+    memset(prec->band_nz_mask, 0, sizeof(prec->band_nz_mask));
     packet_header_t pkt_header;
     /* Fuse data unpack with deadzone dequantization and sign-magnitude conversion when signs are
      * inline (hdr_Fs == 0) and deadzone quantization is active. Keep this condition strictly in
@@ -896,6 +898,7 @@ SvtJxsErrorType_t unpack_precinct(bitstream_reader_t* bitstream, precinct_t* pre
             assert(ypos < MAX_BAND_LINES);
             if (ypos < prec->p_info->b_info[c][b].height) {
                 const int8_t gtli = prec->bands[c][b].gtli;
+                const int32_t bits_before = precinct_bits_left;
                 SvtJxsErrorType_t ret;
                 if (fuse_dq) {
                     ret = unpack_data_dequant_inv_sign(bitstream,
@@ -923,6 +926,9 @@ SvtJxsErrorType_t unpack_precinct(bitstream_reader_t* bitstream, precinct_t* pre
                         SVT_ERROR("Error: unpack_data, invalid bitstream!!!\n");
                     }
                     return SvtJxsErrorDecoderInvalidBitstream;
+                }
+                if (precinct_bits_left != bits_before) {
+                    prec->band_nz_mask[c] |= ((uint64_t)1 << (4u * b + ypos));
                 }
             }
         }

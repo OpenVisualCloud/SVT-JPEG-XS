@@ -122,8 +122,10 @@ extern "C" {
 // BMI2 PEXT fallbacks and POPCNT active-group counting behind a host check.
 #if defined(__GNUC__) || defined(__clang__)
 #define TARGET_GFNI_BMI2_POPCNT __attribute__((target("gfni,bmi2,popcnt")))
+#define TARGET_GFNI_VBMI_BMI2_POPCNT __attribute__((target("gfni,avx512vbmi,bmi2,popcnt")))
 #else
 #define TARGET_GFNI_BMI2_POPCNT
+#define TARGET_GFNI_VBMI_BMI2_POPCNT
 #endif
 
 /* This is a 32 bit pointer and is aligned on a 32 bit word boundary.

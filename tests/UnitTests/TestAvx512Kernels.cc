@@ -1347,4 +1347,192 @@ TEST(avx512_kernels, rct8_v2_vertical_dwt) {
     }
 }
 
+TEST(avx512_kernels, idwt_null_hf_fast_paths) {
+    if (!has_avx512_bmi2()) {
+        GTEST_SKIP();
+    }
+    svt_jxs_test_tool::SVTRandom rnd(-200000, 200000);
+    svt_jxs_test_tool::SVTRandom rnd16(-2000, 2000);
+    const uint32_t lens[] = {2, 3, 4, 7, 15, 16, 17, 18, 19, 31, 32, 33, 34, 35, 63, 64, 65, 97, 130};
+    const uint32_t guard = 16;
+
+    for (uint32_t len : lens) {
+        const uint32_t lf_len = (len + 1) / 2;
+        const uint32_t hf_len = len / 2;
+        std::vector<int32_t> lf_in(lf_len), hf0(len), hf1(len), out0(len), zero32(len, 0);
+        std::vector<int16_t> hf_in(hf_len), zero16(hf_len, 0);
+        for (uint32_t i = 0; i < lf_len; ++i) {
+            lf_in[i] = rnd.random();
+        }
+        for (uint32_t i = 0; i < hf_len; ++i) {
+            hf_in[i] = static_cast<int16_t>(rnd16.random());
+        }
+        for (uint32_t i = 0; i < len; ++i) {
+            hf0[i] = rnd.random();
+            hf1[i] = rnd.random();
+            out0[i] = rnd.random();
+        }
+
+        for (uint8_t shift : {uint8_t(0), uint8_t(1), uint8_t(4), uint8_t(8)}) {
+            /* idwt_horizontal_line_lf32_hf16 NULL HF */
+            std::vector<int32_t> h_ref(len + guard, 0x123456), h_c(len + guard, 0x123456), h_v(len + guard, 0x123456);
+            idwt_horizontal_line_lf32_hf16_c(lf_in.data(), hf_len ? zero16.data() : NULL, h_ref.data(), len, shift);
+            idwt_horizontal_line_lf32_hf16_c(lf_in.data(), NULL, h_c.data(), len, shift);
+            idwt_horizontal_line_lf32_hf16_avx512(lf_in.data(), NULL, h_v.data(), len, shift);
+            ASSERT_EQ(h_c, h_ref) << "h_lf32_c null len=" << len << " shift=" << (int)shift;
+            ASSERT_EQ(h_v, h_ref) << "h_lf32_avx512 null len=" << len << " shift=" << (int)shift;
+
+            /* idwt_vertical_line NULL HF pair (interior precinct) */
+            std::vector<int32_t> v_ref0(len + guard, 0x111), v_ref1(len + guard, 0x222), v_ref2(len + guard, 0x333);
+            std::vector<int32_t> v_c0 = v_ref0, v_c1 = v_ref1, v_c2 = v_ref2;
+            std::vector<int32_t> v_a0 = v_ref0, v_a1 = v_ref1, v_a2 = v_ref2;
+            std::copy(out0.begin(), out0.end(), v_ref0.begin());
+            std::copy(out0.begin(), out0.end(), v_c0.begin());
+            std::copy(out0.begin(), out0.end(), v_a0.begin());
+            int32_t* ref_o[4] = {v_ref0.data(), v_ref1.data(), v_ref2.data(), NULL};
+            int32_t* c_o[4] = {v_c0.data(), v_c1.data(), v_c2.data(), NULL};
+            int32_t* a_o[4] = {v_a0.data(), v_a1.data(), v_a2.data(), NULL};
+            idwt_vertical_line_c(h_ref.data(), zero32.data(), zero32.data(), ref_o, len, 0, 0, 16);
+            idwt_vertical_line_c(h_ref.data(), NULL, NULL, c_o, len, 0, 0, 16);
+            idwt_vertical_line_avx512(h_ref.data(), NULL, NULL, a_o, len, 0, 0, 16);
+            ASSERT_EQ(v_c1, v_ref1) << "vert_c null o1 len=" << len;
+            ASSERT_EQ(v_c2, v_ref2) << "vert_c null o2 len=" << len;
+            ASSERT_EQ(v_a1, v_ref1) << "vert_avx512 null o1 len=" << len;
+            ASSERT_EQ(v_a2, v_ref2) << "vert_avx512 null o2 len=" << len;
+
+            /* idwt_vertical_line_output_{8,16}bit NULL HF pair */
+            for (uint32_t depth8 : {6u, 8u}) {
+                for (uint32_t bw : {depth8, 20u}) {
+                    std::vector<int32_t> r_o2(len + guard, 0x55), c_o2(len + guard, 0x55), a_o2(len + guard, 0x55);
+                    std::vector<uint8_t> r_odd(len + guard, 0x5A), r_ev(len + guard, 0xA5);
+                    std::vector<uint8_t> c_odd = r_odd, c_ev = r_ev, a_odd = r_odd, a_ev = r_ev;
+                    idwt_vertical_line_output_8bit_c(h_ref.data(),
+                                                     zero32.data(),
+                                                     zero32.data(),
+                                                     out0.data(),
+                                                     r_o2.data(),
+                                                     r_odd.data(),
+                                                     r_ev.data(),
+                                                     len,
+                                                     bw,
+                                                     depth8);
+                    idwt_vertical_line_output_8bit_c(
+                        h_ref.data(), NULL, NULL, out0.data(), c_o2.data(), c_odd.data(), c_ev.data(), len, bw, depth8);
+                    idwt_vertical_line_output_8bit_avx512(
+                        h_ref.data(), NULL, NULL, out0.data(), a_o2.data(), a_odd.data(), a_ev.data(), len, bw, depth8);
+                    ASSERT_EQ(c_o2, r_o2);
+                    ASSERT_EQ(c_odd, r_odd);
+                    ASSERT_EQ(c_ev, r_ev);
+                    ASSERT_EQ(a_o2, r_o2);
+                    ASSERT_EQ(a_odd, r_odd);
+                    ASSERT_EQ(a_ev, r_ev);
+                }
+            }
+            for (uint32_t depth : {10u, 14u}) {
+                for (uint32_t bw : {depth, 20u}) {
+                    for (uint8_t msb : {uint8_t(0), uint8_t(1)}) {
+                        std::vector<int32_t> r_o2(len + guard, 0x55), c_o2(len + guard, 0x55), a_o2(len + guard, 0x55);
+                        std::vector<uint16_t> r_odd(len + guard, 0x5A5A), r_ev(len + guard, 0xA5A5);
+                        std::vector<uint16_t> c_odd = r_odd, c_ev = r_ev, a_odd = r_odd, a_ev = r_ev;
+                        idwt_vertical_line_output_16bit_c(h_ref.data(),
+                                                          zero32.data(),
+                                                          zero32.data(),
+                                                          out0.data(),
+                                                          r_o2.data(),
+                                                          r_odd.data(),
+                                                          r_ev.data(),
+                                                          len,
+                                                          bw,
+                                                          depth,
+                                                          msb);
+                        idwt_vertical_line_output_16bit_c(
+                            h_ref.data(), NULL, NULL, out0.data(), c_o2.data(), c_odd.data(), c_ev.data(), len, bw, depth, msb);
+                        idwt_vertical_line_output_16bit_avx512(
+                            h_ref.data(), NULL, NULL, out0.data(), a_o2.data(), a_odd.data(), a_ev.data(), len, bw, depth, msb);
+                        ASSERT_EQ(c_o2, r_o2);
+                        ASSERT_EQ(c_odd, r_odd);
+                        ASSERT_EQ(c_ev, r_ev);
+                        ASSERT_EQ(a_o2, r_o2);
+                        ASSERT_EQ(a_odd, r_odd);
+                        ASSERT_EQ(a_ev, r_ev);
+                    }
+                }
+            }
+
+            /* Fused idwt_horiz_lf32_hf16_vert_output_{8,16}bit_avx512 all 4 (zero_hhf, zero_vhf) combos */
+            for (int z_hhf = 0; z_hhf <= 1; ++z_hhf) {
+                for (int z_vhf = 0; z_vhf <= 1; ++z_vhf) {
+                    const int16_t* ref_hhf = z_hhf ? zero16.data() : hf_in.data();
+                    const int16_t* tst_hhf = z_hhf ? NULL : hf_in.data();
+                    const int32_t* ref_vhf0 = z_vhf ? zero32.data() : hf0.data();
+                    const int32_t* ref_vhf1 = z_vhf ? zero32.data() : hf1.data();
+                    const int32_t* tst_vhf0 = z_vhf ? NULL : hf0.data();
+                    const int32_t* tst_vhf1 = z_vhf ? NULL : hf1.data();
+                    std::vector<int32_t> h_tmp(len);
+                    idwt_horizontal_line_lf32_hf16_c(lf_in.data(), ref_hhf, h_tmp.data(), len, shift);
+
+                    for (uint32_t bw : {8u, 20u}) {
+                        std::vector<int32_t> r_o2(len + guard, 0x55), t_o2(len + guard, 0x55);
+                        std::vector<uint8_t> r_odd(len + guard, 0x5A), r_ev(len + guard, 0xA5);
+                        std::vector<uint8_t> t_odd = r_odd, t_ev = r_ev;
+                        idwt_vertical_line_output_8bit_c(
+                            h_tmp.data(), ref_vhf0, ref_vhf1, out0.data(), r_o2.data(), r_odd.data(), r_ev.data(), len, bw, 8);
+                        idwt_horiz_lf32_hf16_vert_output_8bit_avx512(lf_in.data(),
+                                                                     tst_hhf,
+                                                                     tst_vhf0,
+                                                                     tst_vhf1,
+                                                                     out0.data(),
+                                                                     t_o2.data(),
+                                                                     t_odd.data(),
+                                                                     t_ev.data(),
+                                                                     len,
+                                                                     shift,
+                                                                     bw,
+                                                                     8);
+                        ASSERT_EQ(t_o2, r_o2) << "fused8 o2 len=" << len << " z=" << z_hhf << z_vhf;
+                        ASSERT_EQ(t_odd, r_odd) << "fused8 odd len=" << len << " z=" << z_hhf << z_vhf;
+                        ASSERT_EQ(t_ev, r_ev) << "fused8 ev len=" << len << " z=" << z_hhf << z_vhf;
+                    }
+                    for (uint32_t depth : {10u, 14u}) {
+                        for (uint8_t msb : {uint8_t(0), uint8_t(1)}) {
+                            for (uint32_t bw : {depth, 20u}) {
+                                std::vector<int32_t> r_o2(len + guard, 0x55), t_o2(len + guard, 0x55);
+                                std::vector<uint16_t> r_odd(len + guard, 0x5A5A), r_ev(len + guard, 0xA5A5);
+                                std::vector<uint16_t> t_odd = r_odd, t_ev = r_ev;
+                                idwt_vertical_line_output_16bit_c(h_tmp.data(),
+                                                                  ref_vhf0,
+                                                                  ref_vhf1,
+                                                                  out0.data(),
+                                                                  r_o2.data(),
+                                                                  r_odd.data(),
+                                                                  r_ev.data(),
+                                                                  len,
+                                                                  bw,
+                                                                  depth,
+                                                                  msb);
+                                idwt_horiz_lf32_hf16_vert_output_16bit_avx512(lf_in.data(),
+                                                                              tst_hhf,
+                                                                              tst_vhf0,
+                                                                              tst_vhf1,
+                                                                              out0.data(),
+                                                                              t_o2.data(),
+                                                                              t_odd.data(),
+                                                                              t_ev.data(),
+                                                                              len,
+                                                                              shift,
+                                                                              bw,
+                                                                              depth,
+                                                                              msb);
+                                ASSERT_EQ(t_o2, r_o2) << "fused16 o2 len=" << len << " z=" << z_hhf << z_vhf;
+                                ASSERT_EQ(t_odd, r_odd) << "fused16 odd len=" << len << " z=" << z_hhf << z_vhf;
+                                ASSERT_EQ(t_ev, r_ev) << "fused16 ev len=" << len << " z=" << z_hhf << z_vhf;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #endif /* ARCH_X86_64 */

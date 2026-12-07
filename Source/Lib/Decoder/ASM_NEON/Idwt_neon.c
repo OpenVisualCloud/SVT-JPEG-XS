@@ -102,6 +102,19 @@ void idwt_vertical_line_neon(const int32_t *in_lf, const int32_t *in_hf0, const 
     int32_t *out_0 = out[0];
     int32_t *out_1 = out[1];
     int32_t *out_2 = out[2];
+    assert((in_hf0 == NULL) == (in_hf1 == NULL));
+    if (!in_hf0 && !in_hf1) {
+        for (i = 0; i < simd_len; i += 4) {
+            const int32x4_t lf = vld1q_s32(in_lf + i);
+            vst1q_s32(out_2 + i, lf);
+            vst1q_s32(out_1 + i, vshrq_n_s32(vaddq_s32(vld1q_s32(out_0 + i), lf), 1));
+        }
+        for (; i < len; i++) {
+            out_2[i] = in_lf[i];
+            out_1[i] = (out_0[i] + in_lf[i]) >> 1;
+        }
+        return;
+    }
     for (i = 0; i < simd_len; i += 4) {
         const int32x4_t hf0 = vld1q_s32(in_hf0 + i);
         const int32x4_t out2 = idwt_even_two_hf(vld1q_s32(in_lf + i), hf0, vld1q_s32(in_hf1 + i));
@@ -238,6 +251,36 @@ void idwt_horizontal_line_lf16_hf16_neon(const int16_t *in_lf, const int16_t *in
 void idwt_horizontal_line_lf32_hf16_neon(const int32_t *in_lf, const int16_t *in_hf, int32_t *out, uint32_t len, uint8_t shift) {
     assert((len >= 2) && "[idwt_c()] ERROR: Length is too small!");
     const uint32_t pairs = len / 2;
+    if (!in_hf) {
+        uint32_t k = 1;
+        out[0] = in_lf[0];
+        if (pairs >= 9) {
+            out[2] = in_lf[1];
+            out[1] = (out[0] + out[2]) >> 1;
+            int32x4_t even = vld1q_s32(in_lf + k);
+            while (k + 8 <= pairs) {
+                const uint32_t next = k + 4;
+                const int32x4_t even_next = vld1q_s32(in_lf + next);
+                const int32x4_t even_shifted = vextq_s32(even, even_next, 1);
+                const int32x4_t odd = vshrq_n_s32(vaddq_s32(even, even_shifted), 1);
+                idwt_store_pair(out + 2 * k + 1, odd, even_shifted);
+                even = even_next;
+                k = next;
+            }
+        }
+        for (; k < pairs; k++) {
+            out[2 * k] = in_lf[k];
+            out[2 * k - 1] = (out[2 * k - 2] + out[2 * k]) >> 1;
+        }
+        if (len & 1) {
+            out[len - 1] = in_lf[pairs];
+            out[len - 2] = (out[len - 3] + out[len - 1]) >> 1;
+        }
+        else {
+            out[len - 1] = out[len - 2];
+        }
+        return;
+    }
     const int32x4_t shift_vec = vdupq_n_s32(shift);
     uint32_t k = 1;
 

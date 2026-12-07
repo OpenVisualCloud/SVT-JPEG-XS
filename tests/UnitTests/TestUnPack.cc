@@ -4,6 +4,7 @@
 */
 
 #include "gtest/gtest.h"
+#include <algorithm>
 #include <vector>
 #include "random.h"
 #include "Packing.h"
@@ -274,8 +275,9 @@ TEST(unpack_data_test, unpack_data_AVX2_GFNI) {
 }
 
 TEST(unpack_data_test, unpack_data_AVX512_GFNI) {
-    const CPU_FLAGS required = CPU_FLAGS_AVX512F | CPU_FLAGS_AVX512BW | CPU_FLAGS_AVX512DQ | CPU_FLAGS_AVX512VL | CPU_FLAGS_BMI2;
-    if ((get_cpu_flags() & required) != required || !host_has_gfni()) {
+    const CPU_FLAGS required =
+        CPU_FLAGS_AVX512F | CPU_FLAGS_AVX512BW | CPU_FLAGS_AVX512DQ | CPU_FLAGS_AVX512VL | CPU_FLAGS_BMI2 | CPU_FLAGS_POPCNT;
+    if ((get_cpu_flags() & required) != required || !host_has_gfni() || !host_has_avx512_vbmi2()) {
         GTEST_SKIP();
     }
     unpack_test(unpack_data_avx512_gfni);
@@ -376,11 +378,166 @@ TEST(unpack_data_test, unpack_data_dequant_inv_sign_AVX2_GFNI) {
 }
 
 TEST(unpack_data_test, unpack_data_dequant_inv_sign_AVX512_GFNI) {
-    const CPU_FLAGS required = CPU_FLAGS_AVX512F | CPU_FLAGS_AVX512BW | CPU_FLAGS_AVX512DQ | CPU_FLAGS_AVX512VL | CPU_FLAGS_BMI2;
-    if ((get_cpu_flags() & required) != required || !host_has_gfni()) {
+    const CPU_FLAGS required =
+        CPU_FLAGS_AVX512F | CPU_FLAGS_AVX512BW | CPU_FLAGS_AVX512DQ | CPU_FLAGS_AVX512VL | CPU_FLAGS_BMI2 | CPU_FLAGS_POPCNT;
+    if ((get_cpu_flags() & required) != required || !host_has_gfni() || !host_has_avx512_vbmi2()) {
         GTEST_SKIP();
     }
     unpack_dequant_inv_sign_test(unpack_data_dequant_inv_sign_avx512_gfni);
+}
+
+TEST(unpack_data_test, unpack_data_dequant_inv_sign_AVX512_GFNI_vbmi_boundaries) {
+    const CPU_FLAGS required =
+        CPU_FLAGS_AVX512F | CPU_FLAGS_AVX512BW | CPU_FLAGS_AVX512DQ | CPU_FLAGS_AVX512VL | CPU_FLAGS_BMI2 | CPU_FLAGS_POPCNT;
+    if ((get_cpu_flags() & required) != required || !host_has_gfni() || !host_has_avx512_vbmi2()) {
+        GTEST_SKIP();
+    }
+    svt_jxs_test_tool::SVTRandom rnd(0, 0xFFFF);
+    /* Exercise exact VPERMB/gather transitions in the GFNI fast path: total_nibs in {112,113,114,120},
+     * buffer tail bytes_left around 64 (vbmi_safe_limit boundary), popcnt(m8) in {1,2,3,8},
+     * active_cnt in {5,6,7}, and both fused deadzone (has_sign=1) & standalone (sign_flag=0,1). */
+    const uint32_t n_groups = 64;
+    const uint32_t w = n_groups * GROUP_SIZE;
+    const uint32_t guard = 16;
+
+    for (uint8_t gtli : {uint8_t(0), uint8_t(1), uint8_t(3)}) {
+        const uint8_t max_sz = (gtli == 0) ? 14u : (uint8_t)(TRUNCATION_MAX - gtli);
+        for (int mode = 0; mode < 6; ++mode) {
+            std::vector<uint8_t> gclis(n_groups, gtli);
+            if (mode == 0) {
+                /* 3 sub-blocks hitting total_nibs == 112 (8*14), 113 (7*14+15), and 120 (8*15). */
+                for (uint32_t g = 0; g < 8; ++g) {
+                    gclis[g] = (uint8_t)(gtli + std::min<uint8_t>(max_sz, 13u));
+                }
+                for (uint32_t g = 8; g < 16; ++g) {
+                    gclis[g] = (uint8_t)(gtli + std::min<uint8_t>(max_sz, (g == 8) ? 14u : 13u));
+                }
+                for (uint32_t g = 16; g < 24; ++g) {
+                    gclis[g] = (uint8_t)(gtli + max_sz);
+                }
+            }
+            else if (mode == 1) {
+                /* active_cnt == 5 (<6 scalar chunk path) */
+                for (uint32_t g : {0u, 7u, 15u, 33u, 63u}) {
+                    gclis[g] = (uint8_t)(gtli + 1u + (g % 5u));
+                }
+            }
+            else if (mode == 2) {
+                /* active_cnt == 6 (>=6 sub-block path, mix of popcnt(m8) == 1 and 2) */
+                for (uint32_t g : {1u, 9u, 10u, 17u, 18u, 26u}) {
+                    gclis[g] = (uint8_t)(gtli + 2u);
+                }
+            }
+            else if (mode == 3) {
+                /* popcnt(m8) == 2 in every 8-group sub-block */
+                for (uint32_t sub = 0; sub < 64; sub += 8) {
+                    gclis[sub + 1] = (uint8_t)(gtli + 3u);
+                    gclis[sub + 6] = (uint8_t)(gtli + 4u);
+                }
+            }
+            else if (mode == 4) {
+                /* active_cnt == 7 so (7*15)>>1 == 52 < safe_bytes(62)=55: enters fast path right at
+                 * bytes_left in {62, 63, 64, 65, 66} (exact vbmi_safe_limit transition). */
+                for (uint32_t g : {0u, 1u, 2u, 8u, 9u, 16u, 17u}) {
+                    gclis[g] = (uint8_t)(gtli + 2u);
+                }
+            }
+            else {
+                /* All 64 active with varying sizes */
+                for (uint32_t g = 0; g < 64; ++g) {
+                    gclis[g] = (uint8_t)(gtli + 1u + (g % std::min<uint32_t>(max_sz, 7u)));
+                }
+            }
+
+            uint32_t active_cnt = 0;
+            uint32_t need_nibs = 0;
+            for (uint8_t g : gclis) {
+                if (g > gtli) {
+                    active_cnt++;
+                    need_nibs += (uint32_t)(g - gtli) + 1u;
+                }
+            }
+            const size_t min_bytes = (need_nibs + 3u) / 2u + 2u;
+            /* Fast path requires ((nib + active_cnt * 15) >> 1) < (bs_size - 7). */
+            const size_t fast_min = (size_t)((active_cnt * 15u + 1u) >> 1) + 9u;
+            const size_t sizes_to_test[] = {
+                min_bytes,
+                std::max<size_t>(min_bytes, fast_min),
+                std::max<size_t>(min_bytes, fast_min + 62u),
+                std::max<size_t>(min_bytes, fast_min + 63u),
+                std::max<size_t>(min_bytes, fast_min + 64u),
+                std::max<size_t>(min_bytes, (size_t)62u),
+                std::max<size_t>(min_bytes, (size_t)63u),
+                std::max<size_t>(min_bytes, (size_t)64u),
+                std::max<size_t>(min_bytes, (size_t)65u),
+                std::max<size_t>(min_bytes, fast_min + 128u),
+            };
+            for (size_t bs_size : sizes_to_test) {
+                std::vector<uint8_t> mem(bs_size);
+                for (auto& b : mem) {
+                    b = static_cast<uint8_t>(rnd.random() & 0xFF);
+                }
+                for (uint32_t bit_off : {0u, 4u}) {
+                    /* 1) Fused deadzone unpack_data_dequant_inv_sign_avx512_gfni */
+                    {
+                        bitstream_reader_t bs_ref, bs_tst;
+                        bitstream_reader_init(&bs_ref, mem.data(), bs_size);
+                        bitstream_reader_skip_bits(&bs_ref, bit_off);
+                        bs_tst = bs_ref;
+
+                        std::vector<uint16_t> ref(w + guard, 0xBEEF);
+                        std::vector<uint16_t> tst(w + guard, 0xBEEF);
+                        uint8_t dummy_leftover = 0;
+                        int32_t bits_ref = (int32_t)bitstream_reader_get_left_bits(&bs_ref);
+                        int32_t bits_tst = bits_ref;
+
+                        ASSERT_EQ(unpack_data_c(
+                                      &bs_ref, ref.data(), w, gclis.data(), GROUP_SIZE, gtli, 0, &dummy_leftover, &bits_ref),
+                                  SvtJxsErrorNone);
+                        dequant_c(ref.data(), w, gclis.data(), GROUP_SIZE, gtli, QUANT_TYPE_DEADZONE);
+                        inv_sign_c(ref.data(), w);
+
+                        ASSERT_EQ(unpack_data_dequant_inv_sign_avx512_gfni(
+                                      &bs_tst, tst.data(), w, gclis.data(), GROUP_SIZE, gtli, &bits_tst),
+                                  SvtJxsErrorNone)
+                            << "dq gtli=" << (int)gtli << " mode=" << mode << " sz=" << bs_size << " off=" << bit_off;
+                        ASSERT_EQ(bits_tst, bits_ref);
+                        ASSERT_EQ(bs_tst.offset, bs_ref.offset);
+                        ASSERT_EQ(bs_tst.bits_used, bs_ref.bits_used);
+                        ASSERT_EQ(tst, ref)
+                            << "dq gtli=" << (int)gtli << " mode=" << mode << " sz=" << bs_size << " off=" << bit_off;
+                    }
+                    /* 2) Standalone unpack_data_avx512_gfni (both sign_flag=0 and sign_flag=1) */
+                    for (uint8_t sign_flag : {uint8_t(0), uint8_t(1)}) {
+                        bitstream_reader_t bs_ref, bs_tst;
+                        bitstream_reader_init(&bs_ref, mem.data(), bs_size);
+                        bitstream_reader_skip_bits(&bs_ref, bit_off);
+                        bs_tst = bs_ref;
+
+                        std::vector<uint16_t> ref(w + guard, 0xBEEF);
+                        std::vector<uint16_t> tst(w + guard, 0xBEEF);
+                        uint8_t lo_ref = 0, lo_tst = 0;
+                        int32_t bits_ref = (int32_t)bitstream_reader_get_left_bits(&bs_ref);
+                        int32_t bits_tst = bits_ref;
+
+                        ASSERT_EQ(unpack_data_c(
+                                      &bs_ref, ref.data(), w, gclis.data(), GROUP_SIZE, gtli, sign_flag, &lo_ref, &bits_ref),
+                                  SvtJxsErrorNone);
+                        ASSERT_EQ(unpack_data_avx512_gfni(
+                                      &bs_tst, tst.data(), w, gclis.data(), GROUP_SIZE, gtli, sign_flag, &lo_tst, &bits_tst),
+                                  SvtJxsErrorNone)
+                            << "raw sf=" << (int)sign_flag << " gtli=" << (int)gtli << " mode=" << mode << " sz=" << bs_size;
+                        ASSERT_EQ(bits_tst, bits_ref);
+                        ASSERT_EQ(bs_tst.offset, bs_ref.offset);
+                        ASSERT_EQ(bs_tst.bits_used, bs_ref.bits_used);
+                        ASSERT_EQ(lo_tst, lo_ref);
+                        ASSERT_EQ(tst, ref)
+                            << "raw sf=" << (int)sign_flag << " gtli=" << (int)gtli << " mode=" << mode << " sz=" << bs_size;
+                    }
+                }
+            }
+        }
+    }
 }
 #endif /* ARCH_X86_64 */
 
@@ -500,8 +657,8 @@ TEST(unpack_data_test, unpack_data_out_of_range_gcli) {
         }
     }
     const CPU_FLAGS required_avx512_full =
-        CPU_FLAGS_AVX512F | CPU_FLAGS_AVX512BW | CPU_FLAGS_AVX512DQ | CPU_FLAGS_AVX512VL | CPU_FLAGS_BMI2;
-    if ((get_cpu_flags() & required_avx512_full) == required_avx512_full && host_has_gfni()) {
+        CPU_FLAGS_AVX512F | CPU_FLAGS_AVX512BW | CPU_FLAGS_AVX512DQ | CPU_FLAGS_AVX512VL | CPU_FLAGS_BMI2 | CPU_FLAGS_POPCNT;
+    if ((get_cpu_flags() & required_avx512_full) == required_avx512_full && host_has_gfni() && host_has_avx512_vbmi2()) {
         unpack_test_gcli_out_of_range(unpack_data_avx2, unpack_data_avx512_gfni);
     }
 }

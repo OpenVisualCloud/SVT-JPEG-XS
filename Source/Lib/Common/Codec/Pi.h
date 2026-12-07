@@ -202,7 +202,11 @@ typedef struct precinct {
     //uint32_t global_height;         /* Height of precinct in image, relative to image-space */
     precinct_band_t bands[MAX_COMPONENTS_NUM][MAX_BANDS_PER_COMPONENT_NUM];
     precinct_info_t* p_info;
+    /* Bit (4 * b + ypos) is 1 iff band b line ypos had any non-zero unpacked data (gcli > gtli). */
+    uint64_t band_nz_mask[MAX_COMPONENTS_NUM];
 } precinct_t;
+
+#define PRECINCT_BAND_LINE_NZ(mask, b, y) (((mask) >> (4u * (uint32_t)(b) + (uint32_t)(y))) & 1u)
 
 #define BITS_ALIGN_TO_BYTE(nbits)      (((nbits) + 7) & (~(7)))
 #define BITS_TO_BYTE_WITH_ALIGN(nbits) (((nbits) + 7) >> 3)

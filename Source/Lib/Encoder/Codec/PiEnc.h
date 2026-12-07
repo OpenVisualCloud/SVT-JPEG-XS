@@ -24,6 +24,15 @@ typedef struct pi_enc_comp {
     pi_enc_band_t bands[MAX_BANDS_PER_COMPONENT_NUM]; /* Indexing [0..bands_num]*/
 } pi_enc_component_t;
 
+/* Priority-ordered band descriptor for incremental rate-control refinement */
+typedef struct pi_enc_prio_band {
+    uint8_t comp_id;
+    uint8_t band_id;
+    uint8_t gain;
+    uint8_t priority;
+    uint8_t pkt_idx[MAX_BAND_LINES]; /* Packet containing (comp_id, band_id, line_idx), or UINT8_MAX if none */
+} pi_enc_prio_band_t;
+
 /*Picture Information*/
 typedef struct pi_enc {
     uint32_t coeff_buff_tmp_size_precinct[MAX_COMPONENTS_NUM];
@@ -33,6 +42,10 @@ typedef struct pi_enc {
     uint32_t vped_significance_size_precinct[MAX_COMPONENTS_NUM];
     /* Information on Components */
     pi_enc_component_t components[MAX_COMPONENTS_NUM];
+
+    /* All bands sorted by ascending priority, with packet membership per line */
+    uint32_t bands_by_priority_num;
+    pi_enc_prio_band_t bands_by_priority[MAX_BANDS_NUM];
 
     /* Precalculate max values from weight tables */
     uint8_t max_refinement;   //Refinement can be less or equal to this value

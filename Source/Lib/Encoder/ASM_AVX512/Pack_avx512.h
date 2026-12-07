@@ -24,6 +24,10 @@ void pack_data_groups_avx512_gfni(bitstream_writer_t *bitstream, uint16_t *buf_1
                                   uint8_t gtli, uint8_t sign_flag);
 void pack_data_groups_avx512(bitstream_writer_t *bitstream, uint16_t *buf_16bit, uint8_t *gclis, uint32_t groups, uint8_t gtli,
                              uint8_t sign_flag);
+void pack_data_groups_deadzone_avx512_gfni(bitstream_writer_t *bitstream, uint16_t *buf_16bit, uint8_t *gclis, uint32_t groups,
+                                           uint8_t gtli);
+void pack_data_groups_deadzone_avx512(bitstream_writer_t *bitstream, uint16_t *buf_16bit, uint8_t *gclis, uint32_t groups,
+                                      uint8_t gtli);
 uint32_t rate_control_calc_vpred_cost_nosigf_avx512(uint32_t gcli_width, uint8_t *gcli_data_top_ptr, uint8_t *gcli_data_ptr,
                                                     uint8_t *vpred_bits_pack, uint8_t gtli, uint8_t gtli_max);
 void rate_control_calc_vpred_cost_sigf_nosigf_avx512(uint32_t significance_width, uint32_t gcli_width, uint8_t hdr_Rm,

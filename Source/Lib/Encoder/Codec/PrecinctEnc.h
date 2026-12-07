@@ -70,6 +70,9 @@ typedef struct precinct_enc {
     } bands[MAX_COMPONENTS_NUM][MAX_BANDS_PER_COMPONENT_NUM];
     /*For some RC modes with Vertical Prediction when change precinct need recalculate next precinct.*/
     uint8_t need_recalculate_next_precinct;
+    /* Warm-start hint for rate-control quantization search (persists across precincts on worker). */
+    uint8_t rc_hint_q;
+    uint8_t rc_hint_valid;
 
     /*Precinct pack parameters*/
     uint32_t pack_quantization;

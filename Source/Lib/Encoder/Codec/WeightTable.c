@@ -343,6 +343,10 @@ static int weight_table_recalculate_table(pi_t* pi, weight_tables_t* table, Colo
 static void weight_table_extend_4comp_alpha_last(const weight_tables_t* base3, weight_tables_t* out4, uint8_t* out_gain,
                                                  uint8_t* out_priority) {
     uint32_t bpc = base3->size / 3;
+    assert(bpc <= MAX_BANDS_PER_COMPONENT_NUM);
+    if (bpc > MAX_BANDS_PER_COMPONENT_NUM) {
+        bpc = MAX_BANDS_PER_COMPONENT_NUM;
+    }
     uint8_t luma_priority[MAX_BANDS_PER_COMPONENT_NUM];
     for (uint32_t level = 0; level < bpc; ++level) {
         luma_priority[level] = base3->priority[3 * level + 0];

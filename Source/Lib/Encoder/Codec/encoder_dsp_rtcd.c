@@ -208,6 +208,7 @@ void setup_encoder_rtcd_internal(CPU_FLAGS flags) {
     SET_ONLY_C(gc_precinct_stage_scalar_loop, gc_precinct_stage_scalar_loop_c);
     SET_NEON(gc_precinct_stage_scalar_loop, gc_precinct_stage_scalar_loop_neon);
     SET_AVX2_AVX512(pack_data_groups, pack_data_groups_c, pack_data_groups_avx2, pack_data_groups_avx512);
+    pack_data_groups_deadzone = NULL;
 #ifdef ARCH_X86_64
     /* pack_data_groups_avx2 packs a group's planes with a per-plane loop; PDEP does the same
      * work in four instructions regardless of plane count (see pack_group_helper.h), but needs
@@ -215,11 +216,19 @@ void setup_encoder_rtcd_internal(CPU_FLAGS flags) {
      * never AVX-512, which already uses PDEP - and only when the host (not just the requested
      * tier) actually has BMI2. */
     if ((flags & CPU_FLAGS_AVX2) && !(flags & CPU_FLAGS_AVX512F) && (host_flags & CPU_FLAGS_BMI2)) {
-        pack_data_groups = host_has_gfni() ? pack_data_groups_avx2_gfni : pack_data_groups_avx2_bmi2;
+        const int gfni = host_has_gfni();
+        pack_data_groups = gfni ? pack_data_groups_avx2_gfni : pack_data_groups_avx2_bmi2;
+        pack_data_groups_deadzone = gfni ? pack_data_groups_deadzone_avx2_gfni : pack_data_groups_deadzone_avx2_bmi2;
     }
     /* The bit transpose of eight groups at once with GF2P8AFFINEQB, see Pack_avx512.c */
-    if ((flags & CPU_FLAGS_AVX512F) && (host_flags & CPU_FLAGS_BMI2) && host_has_gfni()) {
-        pack_data_groups = pack_data_groups_avx512_gfni;
+    if (flags & CPU_FLAGS_AVX512F) {
+        if ((host_flags & CPU_FLAGS_BMI2) && host_has_gfni()) {
+            pack_data_groups = pack_data_groups_avx512_gfni;
+            pack_data_groups_deadzone = pack_data_groups_deadzone_avx512_gfni;
+        }
+        else {
+            pack_data_groups_deadzone = pack_data_groups_deadzone_avx512;
+        }
     }
 #endif /* ARCH_X86_64 */
     SET_NEON(pack_data_groups, pack_data_groups_neon);
