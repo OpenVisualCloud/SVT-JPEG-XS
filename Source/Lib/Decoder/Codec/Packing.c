@@ -303,28 +303,70 @@ static INLINE void unpack_gclis_significance(bitstream_reader_t* bitstream, prec
                                              uint32_t ypos) {
     uint8_t* data = b_data->significance_data + ypos * b_info->significance_width;
     const uint32_t width = b_info->significance_width;
-    uint32_t i = 0;
-
-    // If bit is set to 1, then significance group is insignificant.
-    while (i < width && bitstream->bits_used != 0) {
-        data[i++] = read_1_bit(bitstream);
+    if (width == 0) {
+        return;
     }
+
 #if (defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__) || defined(_MSC_VER)
-    const uint32_t whole_bytes = (width - i) >> 3;
-    if (whole_bytes && bitstream->offset <= bitstream->size && whole_bytes <= bitstream->size - bitstream->offset) {
+    const uint32_t u = bitstream->bits_used;
+    const uint32_t total_bits = u + width;
+    const uint32_t bytes_needed = (total_bits + 7u) >> 3;
+    if (bitstream->offset <= bitstream->size && bytes_needed <= bitstream->size - bitstream->offset) {
         const uint8_t* src = bitstream->mem + bitstream->offset;
-        for (uint32_t b = 0; b < whole_bytes; b++) {
-            const uint64_t spread = (((uint64_t)src[b] * 0x8040201008040201ULL) >> 7) & 0x0101010101010101ULL;
-            memcpy(data + i, &spread, sizeof(spread));
-            i += 8;
+        uint32_t i = 0;
+        if (u == 0) {
+            for (; i + 8u <= width; i += 8u) {
+                const uint64_t spread = (((uint64_t)(*src++) * 0x8040201008040201ULL) >> 7) & 0x0101010101010101ULL;
+                memcpy(data + i, &spread, sizeof(spread));
+            }
+            const uint32_t rem = width - i;
+            if (rem) {
+                const uint64_t spread = (((uint64_t)(*src) * 0x8040201008040201ULL) >> 7) & 0x0101010101010101ULL;
+                memcpy(data + i, &spread, rem);
+            }
         }
-        bitstream->offset += whole_bytes;
+        else {
+            const uint32_t rshift = 8u - u;
+            for (; i + 8u <= width; i += 8u) {
+                const uint32_t word = ((uint32_t)src[0] << 8) | (uint32_t)src[1];
+                const uint32_t b8 = (word >> rshift) & 0xFFu;
+                const uint64_t spread = (((uint64_t)b8 * 0x8040201008040201ULL) >> 7) & 0x0101010101010101ULL;
+                memcpy(data + i, &spread, sizeof(spread));
+                src++;
+            }
+            const uint32_t rem = width - i;
+            if (rem) {
+                const uint32_t b8 = (u + rem > 8u) ? ((((uint32_t)src[0] << 8) | (uint32_t)src[1]) >> rshift) & 0xFFu
+                                                   : ((uint32_t)src[0] << u) & 0xFFu;
+                const uint64_t spread = (((uint64_t)b8 * 0x8040201008040201ULL) >> 7) & 0x0101010101010101ULL;
+                memcpy(data + i, &spread, rem);
+            }
+        }
+        bitstream->offset += total_bits >> 3;
+        bitstream->bits_used = total_bits & 7u;
+        return;
     }
 #endif
-    while (i < width) {
-        data[i++] = read_1_bit(bitstream);
+    for (uint32_t i = 0; i < width; i++) {
+        data[i] = read_1_bit(bitstream);
     }
 }
+
+static INLINE void vpred_reconstruct_gclis(uint8_t* dst, const uint8_t* src_x, const uint8_t* top, uint32_t count,
+                                           uint8_t gtli, uint8_t t) {
+    for (uint32_t i = 0; i < count; i++) {
+        const int m_top = (top[i] > t) ? (int)top[i] : (int)t;
+        const int treshold = m_top - (int)gtli;
+        const int x = (int)(int8_t)src_x[i];
+        const int half = (x + 1) >> 1;
+        const int delta_m = (x > 2 * treshold) ? (x - treshold) : ((x & 1) ? -half : half);
+        dst[i] = (uint8_t)(m_top + delta_m);
+    }
+}
+
+/* Forward declaration: unpack_gclis_unary is defined right below and shared with zero-prediction paths. */
+static INLINE SvtJxsErrorType_t unpack_gclis_unary(bitstream_reader_t* bitstream, uint8_t* out, uint32_t count, int8_t gtli,
+                                                   int32_t* precinct_bits_left);
 
 /*Return 0 if read success, Negative when return error.
   Pointer to precinct_bits_left, if success subtract number of reads bits.*/
@@ -332,110 +374,84 @@ SvtJxsErrorType_t unpack_verical_pred_gclis_significance(bitstream_reader_t* bit
                                                          precinct_band_t* b_data_top, precinct_band_info_t* b_info,
                                                          const int ypos, int run_mode, int32_t band_max_lines,
                                                          int32_t* precinct_bits_left) {
-    const int8_t gtli = b_data->gtli;
-    const int8_t gtli_top = (ypos == 0) ? (b_data_top->gtli) : (gtli);
-    const int8_t t = MAX(gtli_top, gtli);
+    const uint8_t gtli = b_data->gtli;
+    const uint8_t gtli_top = (ypos == 0) ? (b_data_top->gtli) : (gtli);
+    const uint8_t t = MAX(gtli_top, gtli);
     const uint32_t gcli_width = b_info->gcli_width;
-    uint8_t* gclis_top = NULL;
-
-    if (ypos == 0) {
-        gclis_top = b_data_top->gcli_data + (band_max_lines - 1) * gcli_width;
-    }
-    else {
-        gclis_top = b_data->gcli_data + (ypos - 1) * gcli_width;
-    }
+    const uint8_t* gclis_top = (ypos == 0) ? (b_data_top->gcli_data + (band_max_lines - 1) * gcli_width)
+                                           : (b_data->gcli_data + (ypos - 1) * gcli_width);
 
     uint8_t* gclis = b_data->gcli_data + ypos * gcli_width;
-    uint8_t* significances = b_data->significance_data + ypos * b_info->significance_width;
-    uint32_t group_num = (gcli_width / SIGNIFICANCE_GROUP_SIZE);
-    uint8_t leftover = (gcli_width % SIGNIFICANCE_GROUP_SIZE);
+    const uint8_t* significances = b_data->significance_data + ypos * b_info->significance_width;
+    const uint32_t group_num = (gcli_width / SIGNIFICANCE_GROUP_SIZE);
+    const uint32_t leftover = (gcli_width % SIGNIFICANCE_GROUP_SIZE);
 
-    vlc_reader_t vlc_reader;
-    vlc_reader_init(&vlc_reader, bitstream, *precinct_bits_left);
-    int8_t error = 0;
-
+    uint32_t insig = 0;
     for (uint32_t group_idx = 0; group_idx < group_num; group_idx++) {
-        uint8_t significance_group_is_significant = !significances[0];
-        if (significance_group_is_significant) {
-            /*VLC decode vertical*/
-            for (uint32_t i = 0; i < SIGNIFICANCE_GROUP_SIZE; i++) {
-                const int m_top = MAX(gclis_top[i], t);
-                int8_t delta_m = 0;
-                int8_t x = vlc_reader_get_next_value(&vlc_reader);
-                error |= x;
-                int treshold = MAX(m_top - gtli, 0);
-                if (x > 2 * treshold) {
-                    delta_m = x - treshold;
-                }
-                else if (x > 0) {
-                    if (x & 1) {
-                        delta_m = -((x + 1) / 2);
-                    }
-                    else {
-                        delta_m = x / 2;
-                    }
-                }
-                gclis[i] = m_top + delta_m;
-            }
-        }
-        else {
-            if (run_mode) {
-                memset(gclis, gtli, SIGNIFICANCE_GROUP_SIZE);
-            }
-            else {
-                for (uint32_t i = 0; i < SIGNIFICANCE_GROUP_SIZE; i++) {
-                    gclis[i] = MAX(gclis_top[i], t);
-                }
-            }
-        }
-
-        significances++;
-        gclis += SIGNIFICANCE_GROUP_SIZE;
-        gclis_top += SIGNIFICANCE_GROUP_SIZE;
+        assert(significances[group_idx] <= 1);
+        insig += significances[group_idx];
+    }
+    uint32_t count = (group_num - insig) * SIGNIFICANCE_GROUP_SIZE;
+    if (leftover && !significances[group_num]) {
+        count += leftover;
     }
 
+    if (count == 0) {
+        if (run_mode) {
+            memset(gclis, gtli, gcli_width);
+        }
+        else {
+            for (uint32_t i = 0; i < gcli_width; i++) {
+                gclis[i] = (gclis_top[i] > t) ? gclis_top[i] : t;
+            }
+        }
+        return SvtJxsErrorNone;
+    }
+
+    /* Decode all significant groups' unary codes in one SIMD pass into the start of gclis, then
+     * scatter & reconstruct backwards so every group is written without overwriting unread codes. */
+    const SvtJxsErrorType_t ret = unpack_gclis_unary(bitstream, gclis, count, 0, precinct_bits_left);
+
+    uint32_t src = count;
     if (leftover) {
-        uint8_t significance_group_is_significant = !significances[0];
-        if (significance_group_is_significant) {
-            /*VLC decode vertical*/
-            for (uint32_t i = 0; i < leftover; i++) {
-                const int m_top = MAX(gclis_top[i], t);
-                int8_t delta_m = 0;
-                int8_t x = vlc_reader_get_next_value(&vlc_reader);
-                error |= x;
-                int treshold = MAX(m_top - gtli, 0);
-                if (x > 2 * treshold) {
-                    delta_m = x - treshold;
-                }
-                else if (x > 0) {
-                    if (x & 1) {
-                        delta_m = -((x + 1) / 2);
-                    }
-                    else {
-                        delta_m = x / 2;
-                    }
-                }
-                gclis[i] = m_top + delta_m;
-            }
+        uint8_t* dst = gclis + group_num * SIGNIFICANCE_GROUP_SIZE;
+        const uint8_t* top = gclis_top + group_num * SIGNIFICANCE_GROUP_SIZE;
+        if (!significances[group_num]) {
+            src -= leftover;
+            uint8_t x_tmp[SIGNIFICANCE_GROUP_SIZE];
+            memcpy(x_tmp, gclis + src, leftover);
+            vpred_reconstruct_gclis(dst, x_tmp, top, leftover, gtli, t);
+        }
+        else if (run_mode) {
+            memset(dst, gtli, leftover);
         }
         else {
-            if (run_mode) {
-                memset(gclis, gtli, leftover);
-            }
-            else {
-                for (uint32_t i = 0; i < leftover; i++) {
-                    gclis[i] = MAX(gclis_top[i], t);
-                }
+            for (uint32_t i = 0; i < leftover; i++) {
+                dst[i] = (top[i] > t) ? top[i] : t;
             }
         }
     }
 
-    /*Check only error at the end.*/
-    if (error < 0) {
-        return SvtJxsErrorDecoderInvalidBitstream;
+    for (uint32_t group_idx = group_num; group_idx-- > 0;) {
+        uint8_t* dst = gclis + group_idx * SIGNIFICANCE_GROUP_SIZE;
+        const uint8_t* top = gclis_top + group_idx * SIGNIFICANCE_GROUP_SIZE;
+        if (!significances[group_idx]) {
+            src -= SIGNIFICANCE_GROUP_SIZE;
+            uint8_t x_tmp[SIGNIFICANCE_GROUP_SIZE];
+            memcpy(x_tmp, gclis + src, SIGNIFICANCE_GROUP_SIZE);
+            vpred_reconstruct_gclis(dst, x_tmp, top, SIGNIFICANCE_GROUP_SIZE, gtli, t);
+        }
+        else if (run_mode) {
+            memset(dst, gtli, SIGNIFICANCE_GROUP_SIZE);
+        }
+        else {
+            for (uint32_t i = 0; i < SIGNIFICANCE_GROUP_SIZE; i++) {
+                dst[i] = (top[i] > t) ? top[i] : t;
+            }
+        }
     }
-    *precinct_bits_left -= vlc_reader_end(&vlc_reader, bitstream);
-    return SvtJxsErrorNone;
+
+    return ret;
 }
 
 /*Return 0 if read success, Negative when return error.
@@ -445,53 +461,15 @@ SvtJxsErrorType_t unpack_verical_pred_gclis_no_significance(bitstream_reader_t* 
                                                             const int ypos, int32_t band_max_lines, int32_t* precinct_bits_left) {
     const uint8_t gtli = b_data->gtli;
     const uint8_t gtli_top = (ypos == 0) ? (b_data_top->gtli) : (gtli);
-    const int8_t t = MAX(gtli_top, gtli);
+    const uint8_t t = MAX(gtli_top, gtli);
     const uint32_t gcli_width = b_info->gcli_width;
-
-    uint8_t* gclis_top = NULL;
-
-    if (ypos == 0) {
-        gclis_top = b_data_top->gcli_data + (band_max_lines - 1) * gcli_width;
-    }
-    else {
-        gclis_top = b_data->gcli_data + (ypos - 1) * gcli_width;
-    }
-
+    const uint8_t* gclis_top = (ypos == 0) ? (b_data_top->gcli_data + (band_max_lines - 1) * gcli_width)
+                                           : (b_data->gcli_data + (ypos - 1) * gcli_width);
     uint8_t* gclis = b_data->gcli_data + ypos * gcli_width;
 
-    vlc_reader_t vlc_reader;
-    vlc_reader_init(&vlc_reader, bitstream, *precinct_bits_left);
-    int8_t error = 0;
-
-    for (uint32_t i = 0; i < gcli_width; i++) {
-        /*VLC decode vertical.*/
-        const int m_top = MAX(gclis_top[i], t);
-        int8_t x = vlc_reader_get_next_value(&vlc_reader);
-        error |= x;
-        int8_t delta_m = 0;
-        int treshold = MAX(m_top - gtli, 0);
-
-        if (x > 2 * treshold) {
-            delta_m = x - treshold;
-        }
-        else if (x > 0) {
-            if (x & 1) {
-                delta_m = -((x + 1) / 2);
-            }
-            else {
-                delta_m = x / 2;
-            }
-        }
-
-        gclis[i] = m_top + delta_m;
-    }
-
-    /*Check only error at the end.*/
-    if (error < 0) {
-        return SvtJxsErrorDecoderInvalidBitstream;
-    }
-    *precinct_bits_left -= vlc_reader_end(&vlc_reader, bitstream);
-    return SvtJxsErrorNone;
+    const SvtJxsErrorType_t ret = unpack_gclis_unary(bitstream, gclis, gcli_width, 0, precinct_bits_left);
+    vpred_reconstruct_gclis(gclis, gclis, gclis_top, gcli_width, gtli, t);
+    return ret;
 }
 
 /* The C version decodes nothing and is never called: unpack_gclis_unary sees it
@@ -699,6 +677,11 @@ SvtJxsErrorType_t unpack_precinct(bitstream_reader_t* bitstream, precinct_t* pre
      * sync with Decoder.c where the separate inv_precinct_calculate_data() pass is skipped. */
     const int fuse_dq = (picture_header_dynamic->hdr_Fs == 0) && (picture_header_dynamic->hdr_Qpih == QUANT_TYPE_DEADZONE) &&
         (unpack_data_dequant_inv_sign != NULL);
+    /* Fuse sign sub-packet unpack with deadzone dequantization and sign-magnitude conversion when
+     * separate signs are active (hdr_Fs != 0) and deadzone quantization is active. Keep strictly in
+     * sync with Decoder.c where the separate inv_precinct_calculate_data() pass is skipped. */
+    const int fuse_sign_dq = (picture_header_dynamic->hdr_Fs != 0) &&
+        (picture_header_dynamic->hdr_Qpih == QUANT_TYPE_DEADZONE) && (unpack_sign_dequant_inv_sign != NULL);
 
     for (uint32_t packet_idx = 0; packet_idx < pi->packets_num; packet_idx++) {
         /***************Packet header BEGIN****************/
@@ -970,12 +953,23 @@ SvtJxsErrorType_t unpack_precinct(bitstream_reader_t* bitstream, precinct_t* pre
                 const uint32_t data_w = prec->p_info->b_info[c][b].width;
                 const uint32_t ypos = pi->packets[packet_idx].line_idx;
                 if (ypos < prec->p_info->b_info[c][b].height) {
-                    SvtJxsErrorType_t ret = unpack_sign(bitstream,
-                                                        prec->bands[c][b].coeff_data + ypos * pi->components[c].bands[b].width,
-                                                        data_w,
-                                                        pi->coeff_group_size,
-                                                        prec->bands[c][b].leftover_signs_to_read[ypos],
-                                                        &precinct_bits_left);
+                    if (!PRECINCT_BAND_LINE_NZ(prec->band_nz_mask[c], b, ypos)) {
+                        continue;
+                    }
+                    SvtJxsErrorType_t ret = fuse_sign_dq
+                        ? unpack_sign_dequant_inv_sign(bitstream,
+                                                       prec->bands[c][b].coeff_data + ypos * pi->components[c].bands[b].width,
+                                                       data_w,
+                                                       pi->coeff_group_size,
+                                                       prec->bands[c][b].gtli,
+                                                       prec->bands[c][b].leftover_signs_to_read[ypos],
+                                                       &precinct_bits_left)
+                        : unpack_sign(bitstream,
+                                      prec->bands[c][b].coeff_data + ypos * pi->components[c].bands[b].width,
+                                      data_w,
+                                      pi->coeff_group_size,
+                                      prec->bands[c][b].leftover_signs_to_read[ypos],
+                                      &precinct_bits_left);
                     if (ret) {
                         if (verbose >= VERBOSE_ERRORS) {
                             SVT_ERROR("Error: unpack_sign, invalid bitstream!!!\n");

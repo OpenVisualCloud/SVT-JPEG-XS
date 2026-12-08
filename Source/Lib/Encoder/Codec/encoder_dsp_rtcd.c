@@ -147,6 +147,14 @@ void setup_encoder_rtcd_internal(CPU_FLAGS flags) {
     SET_NEON(image_shift, image_shift_neon);
     SET_AVX2_AVX512(dwt_horizontal_line, dwt_horizontal_line_c, dwt_horizontal_line_avx2, dwt_horizontal_line_avx512);
     SET_NEON(dwt_horizontal_line, dwt_horizontal_line_neon);
+    SET_AVX2_AVX512(dwt_horizontal_line_out16_both,
+                    dwt_horizontal_line_out16_both_c,
+                    dwt_horizontal_line_out16_both_avx2,
+                    dwt_horizontal_line_out16_both_avx512);
+    SET_AVX2_AVX512(dwt_horizontal_line_out16_hf,
+                    dwt_horizontal_line_out16_hf_c,
+                    dwt_horizontal_line_out16_hf_avx2,
+                    dwt_horizontal_line_out16_hf_avx512);
 
     SET_AVX2_AVX512(transform_V1_Hx_precinct_recalc_HF_prev,
                     transform_V1_Hx_precinct_recalc_HF_prev_c,
@@ -241,6 +249,10 @@ void setup_encoder_rtcd_internal(CPU_FLAGS flags) {
                           gc_precinct_sigflags_max_avx2,
                           gc_precinct_sigflags_max_avx512);
     SET_NEON(gc_precinct_sigflags_max, gc_precinct_sigflags_max_neon);
+    SET_AVX2_AVX512(gc_precinct_stage_scalar_sigflags,
+                    gc_precinct_stage_scalar_sigflags_c,
+                    gc_precinct_stage_scalar_sigflags_avx2,
+                    gc_precinct_stage_scalar_sigflags_avx512);
     SET_AVX2_AVX512(rate_control_calc_vpred_cost_nosigf,
                     rate_control_calc_vpred_cost_nosigf_c,
                     rate_control_calc_vpred_cost_nosigf_avx2,
@@ -283,6 +295,14 @@ void setup_encoder_rtcd_internal(CPU_FLAGS flags) {
                     transform_vertical_loop_lf_hf_hf_line_x_rct_diff_8bit_c,
                     transform_vertical_loop_lf_hf_hf_line_x_rct_diff_8bit_avx2,
                     transform_vertical_loop_lf_hf_hf_line_x_rct_diff_8bit_avx512);
+    SET_AVX2_AVX512(transform_vertical_loop_lf_hf_hf_line_x_rct_y_16bit,
+                    transform_vertical_loop_lf_hf_hf_line_x_rct_y_16bit_c,
+                    transform_vertical_loop_lf_hf_hf_line_x_rct_y_16bit_avx2,
+                    transform_vertical_loop_lf_hf_hf_line_x_rct_y_16bit_avx512);
+    SET_AVX2_AVX512(transform_vertical_loop_lf_hf_hf_line_x_rct_diff_16bit,
+                    transform_vertical_loop_lf_hf_hf_line_x_rct_diff_16bit_c,
+                    transform_vertical_loop_lf_hf_hf_line_x_rct_diff_16bit_avx2,
+                    transform_vertical_loop_lf_hf_hf_line_x_rct_diff_16bit_avx512);
     SET_AVX2_AVX512(
         gc_lossless_stats_gtli0, gc_lossless_stats_gtli0_c, gc_lossless_stats_gtli0_avx2, gc_lossless_stats_gtli0_avx512);
     SET_AVX2_AVX512(rc_lut_derive, rc_lut_derive_c, rc_lut_derive_avx2, rc_lut_derive_avx512);

@@ -13,6 +13,10 @@ extern "C" {
 #endif
 
 void dwt_horizontal_line_avx2(int32_t* out_lf, int32_t* out_hf, const int32_t* in, uint32_t len);
+void dwt_horizontal_line_out16_both_avx2(uint16_t* out_lf, uint16_t* out_hf, const int32_t* in, uint32_t len, int32_t shift,
+                                         int32_t offset);
+void dwt_horizontal_line_out16_hf_avx2(int32_t* out_lf, uint16_t* out_hf, const int32_t* in, uint32_t len, int32_t shift,
+                                       int32_t offset);
 
 /*Optimization Vertical lines loops to AVX*/
 void transform_vertical_loop_hf_line_0_avx2(uint32_t width, int32_t* out_hf, const int32_t* line_0, const int32_t* line_1);
@@ -45,6 +49,17 @@ void transform_vertical_loop_lf_hf_hf_line_x_rct_diff_8bit_avx2(uint32_t width, 
                                                                 const int32_t* in_hf_prev, const uint8_t* a0, const uint8_t* g0,
                                                                 const uint8_t* a1, const uint8_t* g1, const uint8_t* a2,
                                                                 const uint8_t* g2, uint8_t shift);
+void transform_vertical_loop_lf_hf_hf_line_x_rct_y_16bit_avx2(uint32_t width, int32_t* out_lf, int32_t* out_hf,
+                                                              const int32_t* in_hf_prev, const uint16_t* r0, const uint16_t* g0,
+                                                              const uint16_t* b0, const uint16_t* r1, const uint16_t* g1,
+                                                              const uint16_t* b1, const uint16_t* r2, const uint16_t* g2,
+                                                              const uint16_t* b2, uint8_t shift, int32_t offset,
+                                                              uint8_t bit_depth);
+void transform_vertical_loop_lf_hf_hf_line_x_rct_diff_16bit_avx2(uint32_t width, int32_t* out_lf, int32_t* out_hf,
+                                                                 const int32_t* in_hf_prev, const uint16_t* a0,
+                                                                 const uint16_t* g0, const uint16_t* a1, const uint16_t* g1,
+                                                                 const uint16_t* a2, const uint16_t* g2, uint8_t shift,
+                                                                 uint8_t bit_depth);
 void transform_vertical_loop_lf_hf_hf_line_last_even_avx2(uint32_t width, int32_t* out_lf, int32_t* out_hf,
                                                           const int32_t* in_hf_prev, const int32_t* line_0,
                                                           const int32_t* line_1);

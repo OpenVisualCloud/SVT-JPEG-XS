@@ -296,6 +296,16 @@ static SVT_ALWAYS_INLINE uint64_t dequant_deadzone_inv_sign_u64(uint64_t out, __
     return (uint64_t)_mm_cvtsi128_si64(_mm_mask_sub_epi16(mag_dq, neg, zero_128, mag_dq));
 }
 
+static SVT_ALWAYS_INLINE void unpack_zero_groups_avx512(uint16_t* dst, uint32_t n_groups, __m512i zero) {
+    uint32_t k = 0;
+    for (; k + 8u <= n_groups; k += 8u) {
+        _mm512_storeu_si512((void*)(dst + (size_t)k * GROUP_SIZE), zero);
+    }
+    if (k < n_groups) {
+        _mm512_mask_storeu_epi64(dst + (size_t)k * GROUP_SIZE, (__mmask8)((1u << (n_groups - k)) - 1u), zero);
+    }
+}
+
 /* gtli_mode: 0 = compile-time gtli == 0, 1 = compile-time gtli > 0, 2 = runtime gtli. */
 TARGET_GFNI_VBMI_BMI2_POPCNT static SVT_ALWAYS_INLINE void unpack_n_groups_avx512_gfni_impl(
     uint8_t* gclis, uint8_t gtli_arg, reader_short_t* r, uint16_t* buf, uint32_t n_groups, uint32_t safe_bytes,
@@ -308,8 +318,6 @@ TARGET_GFNI_VBMI_BMI2_POPCNT static SVT_ALWAYS_INLINE void unpack_n_groups_avx51
     /* safe_bytes == max(0, bytes_left - 7). A 64-byte load at base + byte_pos stays strictly within
      * bytes_left iff byte_pos + 64 <= safe_bytes + 7, i.e. byte_pos < safe_bytes - 56. */
     const uint32_t vbmi_safe_limit = (safe_bytes >= 57u) ? (safe_bytes - 56u) : 0u;
-
-    memset(buf, 0, (size_t)n_groups * GROUP_SIZE * sizeof(uint16_t));
 
     const __m512i gtli_vec = _mm512_set1_epi8((char)gtli);
     const __m128i gtli_vec128 = _mm512_castsi512_si128(gtli_vec);
@@ -340,7 +348,7 @@ TARGET_GFNI_VBMI_BMI2_POPCNT static SVT_ALWAYS_INLINE void unpack_n_groups_avx51
     const __m512i odd_bytes = _mm512_set1_epi16((short)0xFF00);
     const __m512i unpack_unit = _mm512_set1_epi64((long long)0x0110022004400880ULL);
     const __m512i sign_mask_neg = _mm512_set1_epi16((short)(~BITSTREAM_MASK_SIGN));
-    const __m512i gtli_move_vec = _mm512_set1_epi16((short)((gtli_nonzero && gtli <= TRUNCATION_MAX) ? (1u << (gtli - 1)) : 0u));
+    const __m512i gtli_move_vec = _mm512_set1_epi16((short)((gtli_nonzero && gtli > 0 && gtli <= TRUNCATION_MAX) ? (1u << (gtli - 1)) : 0u));
     const __m128i sign_mask_neg_128 = _mm512_castsi512_si128(sign_mask_neg);
     const __m128i gtli_move_128 = _mm512_castsi512_si128(gtli_move_vec);
 
@@ -351,6 +359,7 @@ TARGET_GFNI_VBMI_BMI2_POPCNT static SVT_ALWAYS_INLINE void unpack_n_groups_avx51
         __mmask64 todo = _mm512_mask_cmpgt_epu8_mask(valid, g_vec, gtli_vec);
         uint16_t* const dst = buf + (size_t)group * GROUP_SIZE;
         if (!todo) {
+            unpack_zero_groups_avx512(dst, chunk, zero);
             group += chunk;
             continue;
         }
@@ -359,8 +368,9 @@ TARGET_GFNI_VBMI_BMI2_POPCNT static SVT_ALWAYS_INLINE void unpack_n_groups_avx51
             ((nib + active_cnt * (14u + (uint32_t)has_sign)) >> 1) < safe_bytes) {
             const uint8_t* const g_ptr = gclis + group;
 
-            /* Very sparse 64-group chunk (<6 active): scalar BMI2 PEXT beats 8-group GFNI setup. */
+            /* Very sparse 64-group chunk (<6 active): zero chunk inline + scalar BMI2 PEXT. */
             if (active_cnt < 6) {
+                unpack_zero_groups_avx512(dst, chunk, zero);
                 while (todo) {
                     const uint32_t k = svt_first_set_bit(todo);
                     todo &= todo - 1;
@@ -387,14 +397,25 @@ TARGET_GFNI_VBMI_BMI2_POPCNT static SVT_ALWAYS_INLINE void unpack_n_groups_avx51
                 continue;
             }
 
-            for (uint32_t sub = 0; sub < chunk && todo; sub += 8, todo >>= 8) {
-                const uint8_t m8 = (uint8_t)(todo & 0xFFu);
-                if (!m8) {
-                    continue;
+            for (uint32_t sub = 0; sub < chunk; sub += 8, todo >>= 8) {
+                if (!todo) {
+                    unpack_zero_groups_avx512(dst + (size_t)sub * GROUP_SIZE, chunk - sub, zero);
+                    break;
                 }
                 const uint32_t rem = MIN(chunk - sub, 8u);
-                /* Run 8-group VPERMB/gather + GFNI transpose when at least 2 of 8 groups are active;
-                 * single active group uses scalar BMI2 PEXT. */
+                const uint8_t m8 = (uint8_t)(todo & 0xFFu);
+                if (!m8) {
+                    if (rem == 8u) {
+                        _mm512_storeu_si512((void*)(dst + (size_t)sub * GROUP_SIZE), zero);
+                    }
+                    else {
+                        _mm512_mask_storeu_epi64(dst + (size_t)sub * GROUP_SIZE, (__mmask8)((1u << rem) - 1u), zero);
+                    }
+                    continue;
+                }
+                /* Run 8-group VPERMB/gather + GFNI transpose when at least 2 of 8 groups are active
+                 * (writes all rem groups with 0s in inactive lanes, so no prior zeroing needed);
+                 * single active group zeros inline and uses scalar BMI2 PEXT. */
                 if (_mm_popcnt_u32(m8) >= 2) {
                     const __m128i raw_g = (rem == 8u) ? _mm_loadl_epi64((const __m128i*)(g_ptr + sub))
                                                       : _mm_maskz_loadu_epi8((__mmask16)((1u << rem) - 1u), g_ptr + sub);
@@ -467,6 +488,12 @@ TARGET_GFNI_VBMI_BMI2_POPCNT static SVT_ALWAYS_INLINE void unpack_n_groups_avx51
                     nib += total_nibs;
                 }
                 else {
+                    if (rem == 8u) {
+                        _mm512_storeu_si512((void*)(dst + (size_t)sub * GROUP_SIZE), zero);
+                    }
+                    else {
+                        _mm512_mask_storeu_epi64(dst + (size_t)sub * GROUP_SIZE, (__mmask8)((1u << rem) - 1u), zero);
+                    }
                     const uint32_t k = sub + svt_first_set_bit(m8);
                     const uint32_t size = (uint32_t)g_ptr[k] - gtli;
                     uint64_t out;
@@ -491,6 +518,7 @@ TARGET_GFNI_VBMI_BMI2_POPCNT static SVT_ALWAYS_INLINE void unpack_n_groups_avx51
             group += chunk;
             continue;
         }
+        unpack_zero_groups_avx512(dst, chunk, zero);
         while (todo) {
             const uint32_t k = svt_first_set_bit(todo);
             const uint32_t size = (uint32_t)gclis[group + k] - gtli;
@@ -543,6 +571,10 @@ tail:
                 out = dequant_deadzone_inv_sign_u64(out, sign_mask_neg_128, gtli_move_128, zero_128);
             }
             memcpy(buf, &out, sizeof(out));
+        }
+        else {
+            const uint64_t z = 0;
+            memcpy(buf, &z, sizeof(z));
         }
         buf += GROUP_SIZE;
     }
@@ -783,58 +815,95 @@ void unpack_gclis_sig_scatter_avx512(uint8_t* gclis, const uint8_t* significance
     }
 }
 
+static INLINE uint32_t unpack_bitrev32(uint32_t x) {
+    x = ((x & 0x55555555u) << 1) | ((x >> 1) & 0x55555555u);
+    x = ((x & 0x33333333u) << 2) | ((x >> 2) & 0x33333333u);
+    x = ((x & 0x0F0F0F0Fu) << 4) | ((x >> 4) & 0x0F0F0F0Fu);
+    return (x << 24) | ((x & 0x0000FF00u) << 8) | ((x >> 8) & 0x0000FF00u) | (x >> 24);
+}
+
 /* The signs of the coefficients buf[0] to buf[31] that valid selects (all thirty-two, or the first ones of
- * the last step of a line), from the stream at *offset and *bits_used. As unpack_sign_32_avx2_bmi2, with
- * AVX-512BW: VPERMW reverses the coefficients, so that lane t is buf[31 - t], one compare makes their
- * non-zero mask in that order, and the coefficients out of valid are neither read nor written.
+ * the last step of a line), from the stream at *offset and *bits_used. Reversing the k read sign bits in
+ * GPR lets PDEP deposit them directly onto the natural-order non-zero mask without any VPERMW lane shuffles.
+ * When fuse_dq != 0, applies deadzone dequantization (when has_gtli != 0) and sign-magnitude to two's
+ * complement conversion in the same pass.
  *
  * Returns 1 if the signs need more bits than *bits_left; the stream is not read and *bits_left is not
  * changed then. */
-TARGET_BMI2_POPCNT static INLINE int32_t unpack_sign_32_avx512(const uint8_t* mem, uint32_t size, uint32_t* offset,
-                                                               uint32_t* bits_used, uint16_t* buf, __mmask32 valid,
-                                                               int32_t* bits_left) {
-    const __m512i reverse = _mm512_set_epi16(
-        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31);
-    const __m512i reversed = _mm512_permutexvar_epi16(reverse, _mm512_maskz_loadu_epi16(valid, buf));
-    const uint32_t mask = (uint32_t)_mm512_cmpneq_epi16_mask(reversed, _mm512_setzero_si512());
-    if (mask == 0) {
+TARGET_BMI2_POPCNT static SVT_ALWAYS_INLINE int32_t unpack_sign_32_avx512_impl(
+    const uint8_t* mem, uint32_t size, uint32_t* offset, uint32_t* bits_used, uint16_t* buf, __mmask32 valid,
+    int32_t* bits_left, __m512i gtli_move_vec, const int fuse_dq, const int has_gtli) {
+    const __m512i zero = _mm512_setzero_si512();
+    const __m512i v = _mm512_maskz_loadu_epi16(valid, buf);
+    const __mmask32 nz = _mm512_cmpneq_epi16_mask(v, zero);
+    if (nz == 0) {
         return 0;
     }
 
-    const uint32_t k = (uint32_t)_mm_popcnt_u32(mask);
+    const uint32_t k = (uint32_t)_mm_popcnt_u32((uint32_t)nz);
     if (*bits_left < (int32_t)k) {
         return 1;
     }
     *bits_left -= (int32_t)k;
-    /* Bit t is the sign of lane t, see unpack_sign_32_avx2_bmi2 */
-    const uint32_t signs = _pdep_u32(unpack_read_sign_bits(mem, size, offset, bits_used, k), mask);
+    const uint32_t raw_bits = unpack_read_sign_bits(mem, size, offset, bits_used, k);
+    /* Bit j (0..31) of signs is the stream sign bit for buf[j]. k is in [1..32], so (32 - k) < 32. */
+    const __mmask32 signs = (__mmask32)_pdep_u32(unpack_bitrev32(raw_bits) >> (32u - k), (uint32_t)nz);
 
-    const __m512i with_signs = _mm512_mask_mov_epi16(
-        reversed, (__mmask32)signs, _mm512_or_si512(reversed, _mm512_set1_epi16((int16_t)BITSTREAM_MASK_SIGN)));
-    _mm512_mask_storeu_epi16(buf, valid, _mm512_permutexvar_epi16(reverse, with_signs));
+    __m512i out;
+    if (fuse_dq) {
+        const __m512i sign_mask_neg = _mm512_set1_epi16((short)(~BITSTREAM_MASK_SIGN));
+        __m512i mag = _mm512_and_si512(v, sign_mask_neg);
+        if (has_gtli) {
+            const __mmask32 nz_mag = _mm512_test_epi16_mask(mag, mag);
+            mag = _mm512_mask_mov_epi16(mag, nz_mag, _mm512_or_si512(mag, gtli_move_vec));
+        }
+        const __mmask32 neg = signs | _mm512_movepi16_mask(v);
+        out = _mm512_mask_sub_epi16(mag, neg, zero, mag);
+    }
+    else {
+        out = _mm512_mask_mov_epi16(v, signs, _mm512_or_si512(v, _mm512_set1_epi16((int16_t)BITSTREAM_MASK_SIGN)));
+    }
+    _mm512_mask_storeu_epi16(buf, valid, out);
     return 0;
 }
 
-/* Same result as unpack_sign_avx2_bmi2, and the same error on a corrupt stream. The last step of a line that
- * does not end on a multiple of thirty-two takes a masked load and store, instead of a copy. */
-TARGET_BMI2_POPCNT SvtJxsErrorType_t unpack_sign_avx512(bitstream_reader_t* bitstream, uint16_t* buf, uint32_t w,
-                                                        uint32_t group_size, uint8_t leftover_signs_num,
-                                                        int32_t* precinct_bits_left) {
+TARGET_BMI2_POPCNT static SVT_ALWAYS_INLINE SvtJxsErrorType_t unpack_sign_avx512_impl(
+    bitstream_reader_t* bitstream, uint16_t* buf, uint32_t w, uint32_t group_size, uint8_t gtli, uint8_t leftover_signs_num,
+    int32_t* precinct_bits_left, const int fuse_dq, const int has_gtli) {
     UNUSED(group_size);
     assert(group_size == GROUP_SIZE);
     uint32_t offset = bitstream->offset;
     uint32_t bits_used = bitstream->bits_used;
     int32_t bits_left = *precinct_bits_left;
     int32_t short_of_bits = 0;
+    const __m512i gtli_move_vec =
+        (fuse_dq && has_gtli) ? _mm512_set1_epi16((short)((gtli > 0 && gtli <= TRUNCATION_MAX) ? (1u << (gtli - 1)) : 0u))
+                              : _mm512_setzero_si512();
 
     uint32_t i = 0;
     for (; i + 32 <= w && !short_of_bits; i += 32) {
-        short_of_bits = unpack_sign_32_avx512(
-            bitstream->mem, bitstream->size, &offset, &bits_used, buf + i, (__mmask32)0xFFFFFFFFu, &bits_left);
+        short_of_bits = unpack_sign_32_avx512_impl(bitstream->mem,
+                                                   bitstream->size,
+                                                   &offset,
+                                                   &bits_used,
+                                                   buf + i,
+                                                   (__mmask32)0xFFFFFFFFu,
+                                                   &bits_left,
+                                                   gtli_move_vec,
+                                                   fuse_dq,
+                                                   has_gtli);
     }
     if (i < w && !short_of_bits) {
-        short_of_bits = unpack_sign_32_avx512(
-            bitstream->mem, bitstream->size, &offset, &bits_used, buf + i, (__mmask32)((1u << (w - i)) - 1u), &bits_left);
+        short_of_bits = unpack_sign_32_avx512_impl(bitstream->mem,
+                                                   bitstream->size,
+                                                   &offset,
+                                                   &bits_used,
+                                                   buf + i,
+                                                   (__mmask32)((1u << (w - i)) - 1u),
+                                                   &bits_left,
+                                                   gtli_move_vec,
+                                                   fuse_dq,
+                                                   has_gtli);
     }
     bitstream->offset = offset;
     bitstream->bits_used = bits_used;
@@ -851,4 +920,22 @@ TARGET_BMI2_POPCNT SvtJxsErrorType_t unpack_sign_avx512(bitstream_reader_t* bits
         bitstream_reader_skip_bits(bitstream, leftover_signs_num);
     }
     return SvtJxsErrorNone;
+}
+
+/* Same result as unpack_sign_avx2_bmi2, and the same error on a corrupt stream. The last step of a line that
+ * does not end on a multiple of thirty-two takes a masked load and store, instead of a copy. */
+TARGET_BMI2_POPCNT SvtJxsErrorType_t unpack_sign_avx512(bitstream_reader_t* bitstream, uint16_t* buf, uint32_t w,
+                                                        uint32_t group_size, uint8_t leftover_signs_num,
+                                                        int32_t* precinct_bits_left) {
+    return unpack_sign_avx512_impl(bitstream, buf, w, group_size, 0, leftover_signs_num, precinct_bits_left, 0, 0);
+}
+
+TARGET_BMI2_POPCNT SvtJxsErrorType_t unpack_sign_dequant_inv_sign_avx512(bitstream_reader_t* bitstream, uint16_t* buf, uint32_t w,
+                                                                         uint32_t group_size, uint8_t gtli,
+                                                                         uint8_t leftover_signs_num,
+                                                                         int32_t* precinct_bits_left) {
+    if (gtli) {
+        return unpack_sign_avx512_impl(bitstream, buf, w, group_size, gtli, leftover_signs_num, precinct_bits_left, 1, 1);
+    }
+    return unpack_sign_avx512_impl(bitstream, buf, w, group_size, 0, leftover_signs_num, precinct_bits_left, 1, 0);
 }

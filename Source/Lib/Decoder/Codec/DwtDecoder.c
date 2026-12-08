@@ -14,6 +14,7 @@
 /* Left-shift that avoids undefined behavior for negative values (C11 §6.5.7). */
 
 #include "decoder_dsp_rtcd.h"
+#include "common_dsp_rtcd.h"
 #include "Idwt.h"
 
 inv_transform_V0_ptr_t inv_transform_V0_get_function_ptr(uint8_t decom_h) {
@@ -90,7 +91,8 @@ static void transform_component_line_V1_Hx_impl(const pi_component_t* const comp
     //STAGE 1 hf
     const uint32_t need_hf1 = !((height & 1) && if_last_precinct);
     if (need_hf1 && hf1_nz) {
-        idwt_horizontal_line_lf16_hf16(buf_hf_1, buf_hf_2, hf_1, len, shift);
+        idwt_horizontal_line_lf16_hf16(
+            buf_hf_1, PRECINCT_BAND_LINE_NZ(nz_cur, idwt_idx + 2, 0) ? buf_hf_2 : NULL, hf_1, len, shift);
     }
     //STAGE 2
     if (!if_first_precinct && !if_last_precinct && height != 2 && !hf0_nz && !hf1_nz) {
@@ -135,7 +137,8 @@ static void transform_component_line_V1_Hx_output(const pi_component_t* const co
 
     inv_transform_V0_Hn(component, buffer_in, lf, lf_buff_tmp, shift);
     if (hf1_nz) {
-        idwt_horizontal_line_lf16_hf16(buf_hf_1, buf_hf_2, hf_1, len, shift);
+        idwt_horizontal_line_lf16_hf16(
+            buf_hf_1, PRECINCT_BAND_LINE_NZ(nz_cur, idwt_idx + 2, 0) ? buf_hf_2 : NULL, hf_1, len, shift);
     }
 
     const int32_t* vhf0 = hf_0;
@@ -332,7 +335,8 @@ static void transform_component_line_V2_Hx_impl(const pi_component_t* const comp
         int32_t* hf_l0 = tmp_buffer_out + 1 * component->width;
         int32_t* hf_l1 = tmp_buffer_out + 2 * component->width;
         if (PRECINCT_BAND_LINE_NZ(nz_cur, b_lh, 0) | PRECINCT_BAND_LINE_NZ(nz_cur, b_hh, 0)) {
-            idwt_horizontal_line_lf16_hf16(lf_hf_l0, hf_hf_l0, hf_l0, component->width, shift);
+            idwt_horizontal_line_lf16_hf16(
+                lf_hf_l0, PRECINCT_BAND_LINE_NZ(nz_cur, b_hh, 0) ? hf_hf_l0 : NULL, hf_l0, component->width, shift);
         }
         else {
             memset(hf_l0, 0, (size_t)component->width * sizeof(int32_t));
@@ -341,7 +345,8 @@ static void transform_component_line_V2_Hx_impl(const pi_component_t* const comp
         if (PRECINCT_BAND_LINE_NZ(nz_cur, b_lh, 1) | PRECINCT_BAND_LINE_NZ(nz_cur, b_hh, 1)) {
             int16_t* lf_hf_l1 = buffer_in[b_lh] + component->bands[b_lh].width;
             int16_t* hf_hf_l1 = buffer_in[b_hh] + component->bands[b_hh].width;
-            idwt_horizontal_line_lf16_hf16(lf_hf_l1, hf_hf_l1, hf_l1, component->width, shift);
+            idwt_horizontal_line_lf16_hf16(
+                lf_hf_l1, PRECINCT_BAND_LINE_NZ(nz_cur, b_hh, 1) ? hf_hf_l1 : NULL, hf_l1, component->width, shift);
         }
 
         //stage 4
@@ -518,7 +523,8 @@ static void transform_component_line_V2_Hx_impl(const pi_component_t* const comp
         if (PRECINCT_BAND_LINE_NZ(nz_cur, b_lh, i) | PRECINCT_BAND_LINE_NZ(nz_cur, b_hh, i)) {
             int16_t* hf_hf_l0 = buffer_in[b_hh] + i * component->bands[b_hh].width;
             int16_t* lf_hf_l0 = buffer_in[b_lh] + i * component->bands[b_lh].width;
-            idwt_horizontal_line_lf16_hf16(lf_hf_l0, hf_hf_l0, hf_l0, component->width, shift);
+            idwt_horizontal_line_lf16_hf16(
+                lf_hf_l0, PRECINCT_BAND_LINE_NZ(nz_cur, b_hh, i) ? hf_hf_l0 : NULL, hf_l0, component->width, shift);
         }
 
         buffer_out += 2;
@@ -590,13 +596,15 @@ void new_transform_component_line_output(const pi_component_t* const component, 
 /* Interior V2 inverse DWT fused with inverse RCT and linear output scaling across components 0..2.
  * Produces the exact same 4 output lines and leaves the same ring-buffer state in buffer_out[c]
  * (out2) and tmp_l0[c] (the two alternating HF horizontal lines) as running
- * transform_component_line_V2_Hx() independently per component, so the next precinct (whether fused
- * or unfused, e.g. the last precinct of the frame) continues seamlessly. */
-void new_transform_component_line_rct_output_V2(const pi_component_t* const component,
-                                                int16_t* buffer_in[3][MAX_BANDS_PER_COMPONENT_NUM],
-                                                int16_t* buffer_in_prev[3][MAX_BANDS_PER_COMPONENT_NUM],
-                                                int32_t* buffer_out[3][8], uint32_t precinct_line_idx, int32_t* buffer_tmp[3],
-                                                uint32_t precinct_num, uint8_t shift, const idwt_rct_output_cfg_t* out_cfg) {
+ * transform_component_line_V2_Hx_impl() independently per component, so the next precinct (whether
+ * fused or unfused, e.g. the last precinct of the frame) continues seamlessly. */
+void new_transform_component_line_rct_output_V2_masked(const pi_component_t* const component,
+                                                       int16_t* buffer_in[3][MAX_BANDS_PER_COMPONENT_NUM],
+                                                       int16_t* buffer_in_prev[3][MAX_BANDS_PER_COMPONENT_NUM],
+                                                       int32_t* buffer_out[3][8], uint32_t precinct_line_idx,
+                                                       int32_t* buffer_tmp[3], uint32_t precinct_num, uint8_t shift,
+                                                       const idwt_rct_output_cfg_t* out_cfg, const uint64_t nz_cur[3],
+                                                       const uint64_t nz_prev[3]) {
     assert(component->decom_v == 2 && precinct_line_idx > 0 && precinct_line_idx < (precinct_num - 1));
     const uint32_t V1_len = (component->width / 2) + (component->width & 1);
     const uint32_t idwt_idx = (uint32_t)(component->decom_h - 1);
@@ -616,19 +624,54 @@ void new_transform_component_line_rct_output_V2(const pi_component_t* const comp
         V1_buf[c][1] = tmp_v1 + ((2 * precinct_line_idx + 1) % 4) * V1_len;
         V1_buf[c][2] = tmp_v1 + ((2 * precinct_line_idx + 2) % 4) * V1_len;
         V1_buf[c][3] = tmp_v1 + ((2 * precinct_line_idx + 3) % 4) * V1_len;
-        transform_component_line_V1_Hx(
-            component, buffer_in[c], V1_buf[c], precinct_line_idx, buffer_tmp[c], precinct_num, idwt_idx, V1_len, shift);
+        transform_component_line_V1_Hx_impl(component,
+                                            buffer_in[c],
+                                            V1_buf[c],
+                                            precinct_line_idx,
+                                            buffer_tmp[c],
+                                            precinct_num,
+                                            idwt_idx,
+                                            V1_len,
+                                            shift,
+                                            nz_cur[c],
+                                            nz_prev[c]);
         tmp_l0[c] = tmp_v1 + 4 * V1_len;
     }
+
+    const int use_fused_hv = (out_cfg->bit_depth == 8) ? (idwt_horiz_lf32_hf16_vert_rct_output_8bit != NULL)
+                                                       : (idwt_horiz_lf32_hf16_vert_rct_output_16bit != NULL);
 
     for (uint32_t i = 0; i < 2; i++) {
         const int32_t* hf_l0[3];
         const int32_t* hf_l1[3];
         const int32_t* in_out0[3];
         int32_t* out2[3];
+        const int16_t* in_hf_h[3];
         for (uint32_t c = 0; c < 3; c++) {
-            hf_l0[c] = tmp_l0[c] + (1 + (i & 1u)) * w;
-            hf_l1[c] = tmp_l0[c] + (1 + ((i + 1u) & 1u)) * w;
+            int32_t* h0 = tmp_l0[c] + (1 + (i & 1u)) * w;
+            int32_t* h1 = tmp_l0[c] + (1 + ((i + 1u) & 1u)) * w;
+            const uint32_t hl_nz = i ? (uint32_t)PRECINCT_BAND_LINE_NZ(nz_cur[c], b_hl, 0)
+                                     : (uint32_t)PRECINCT_BAND_LINE_NZ(nz_prev[c], b_hl, 1);
+            const uint32_t hf0_nz = (uint32_t)(PRECINCT_BAND_LINE_NZ(nz_prev[c], b_lh, i) |
+                                               PRECINCT_BAND_LINE_NZ(nz_prev[c], b_hh, i));
+            const uint32_t hf1_nz = i
+                ? (uint32_t)(PRECINCT_BAND_LINE_NZ(nz_cur[c], b_lh, 0) | PRECINCT_BAND_LINE_NZ(nz_cur[c], b_hh, 0))
+                : (uint32_t)(PRECINCT_BAND_LINE_NZ(nz_prev[c], b_lh, 1) | PRECINCT_BAND_LINE_NZ(nz_prev[c], b_hh, 1));
+            in_hf_h[c] = hl_nz ? (i ? buffer_in[c][b_hl] : (buffer_in_prev[c][b_hl] + w_hl)) : NULL;
+            if (use_fused_hv && !hf0_nz && !hf1_nz) {
+                hf_l0[c] = NULL;
+                hf_l1[c] = NULL;
+            }
+            else {
+                if (!hf0_nz) {
+                    memset(h0, 0, (size_t)w * sizeof(int32_t));
+                }
+                if (!hf1_nz) {
+                    memset(h1, 0, (size_t)w * sizeof(int32_t));
+                }
+                hf_l0[c] = h0;
+                hf_l1[c] = h1;
+            }
             in_out0[c] = buffer_out[c][2 * i];
             out2[c] = buffer_out[c][2 * i + 2];
         }
@@ -642,9 +685,6 @@ void new_transform_component_line_rct_output_V2(const pi_component_t* const comp
             }
             if (idwt_horiz_lf32_hf16_vert_rct_output_8bit) {
                 const int32_t* in_lf_h[3] = {V1_buf[0][i + 1], V1_buf[1][i + 1], V1_buf[2][i + 1]};
-                const int16_t* in_hf_h[3] = {i ? buffer_in[0][b_hl] : (buffer_in_prev[0][b_hl] + w_hl),
-                                             i ? buffer_in[1][b_hl] : (buffer_in_prev[1][b_hl] + w_hl),
-                                             i ? buffer_in[2][b_hl] : (buffer_in_prev[2][b_hl] + w_hl)};
                 idwt_horiz_lf32_hf16_vert_rct_output_8bit(
                     in_lf_h, in_hf_h, hf_l0, hf_l1, in_out0, out2, dst_odd, dst_even, w, shift, out_cfg->bw, out_cfg->bit_depth);
             }
@@ -652,8 +692,7 @@ void new_transform_component_line_rct_output_V2(const pi_component_t* const comp
                 const int32_t* lf_l0[3];
                 for (uint32_t c = 0; c < 3; c++) {
                     int32_t* lf_dst = tmp_l0[c];
-                    int16_t* hf_lf_l0 = i ? buffer_in[c][b_hl] : (buffer_in_prev[c][b_hl] + w_hl);
-                    idwt_horizontal_line_lf32_hf16(V1_buf[c][i + 1], hf_lf_l0, lf_dst, w, shift);
+                    idwt_horizontal_line_lf32_hf16(V1_buf[c][i + 1], in_hf_h[c], lf_dst, w, shift);
                     lf_l0[c] = lf_dst;
                 }
                 idwt_vertical_line_rct_output_8bit(
@@ -661,33 +700,201 @@ void new_transform_component_line_rct_output_V2(const pi_component_t* const comp
             }
         }
         else {
-            const int32_t* lf_l0[3];
             uint16_t* dst_odd[3];
             uint16_t* dst_even[3];
             for (uint32_t c = 0; c < 3; c++) {
-                int32_t* lf_dst = tmp_l0[c];
-                int16_t* hf_lf_l0 = i ? buffer_in[c][b_hl] : (buffer_in_prev[c][b_hl] + w_hl);
-                idwt_horizontal_line_lf32_hf16(V1_buf[c][i + 1], hf_lf_l0, lf_dst, w, shift);
-                lf_l0[c] = lf_dst;
                 dst_odd[c] = ((uint16_t*)out_cfg->out_buf[c]) + (size_t)(out_cfg->first_line + 2 * i) * out_cfg->stride[c];
                 dst_even[c] = dst_odd[c] + out_cfg->stride[c];
             }
-            idwt_vertical_line_rct_output_16bit(lf_l0,
-                                                hf_l0,
-                                                hf_l1,
-                                                in_out0,
-                                                out2,
-                                                dst_odd,
-                                                dst_even,
-                                                w,
-                                                out_cfg->bw,
-                                                out_cfg->bit_depth,
-                                                out_cfg->msb_aligned);
+            if (idwt_horiz_lf32_hf16_vert_rct_output_16bit) {
+                const int32_t* in_lf_h[3] = {V1_buf[0][i + 1], V1_buf[1][i + 1], V1_buf[2][i + 1]};
+                idwt_horiz_lf32_hf16_vert_rct_output_16bit(in_lf_h,
+                                                           in_hf_h,
+                                                           hf_l0,
+                                                           hf_l1,
+                                                           in_out0,
+                                                           out2,
+                                                           dst_odd,
+                                                           dst_even,
+                                                           w,
+                                                           shift,
+                                                           out_cfg->bw,
+                                                           out_cfg->bit_depth,
+                                                           out_cfg->msb_aligned);
+            }
+            else {
+                const int32_t* lf_l0[3];
+                for (uint32_t c = 0; c < 3; c++) {
+                    int32_t* lf_dst = tmp_l0[c];
+                    idwt_horizontal_line_lf32_hf16(V1_buf[c][i + 1], in_hf_h[c], lf_dst, w, shift);
+                    lf_l0[c] = lf_dst;
+                }
+                idwt_vertical_line_rct_output_16bit(lf_l0,
+                                                    hf_l0,
+                                                    hf_l1,
+                                                    in_out0,
+                                                    out2,
+                                                    dst_odd,
+                                                    dst_even,
+                                                    w,
+                                                    out_cfg->bw,
+                                                    out_cfg->bit_depth,
+                                                    out_cfg->msb_aligned);
+            }
         }
 
         for (uint32_t c = 0; c < 3; c++) {
-            idwt_horizontal_line_lf16_hf16(
-                buffer_in[c][b_lh] + i * w_lh, buffer_in[c][b_hh] + i * w_hh, tmp_l0[c] + (1 + (i & 1u)) * w, w, shift);
+            if (PRECINCT_BAND_LINE_NZ(nz_cur[c], b_lh, i) | PRECINCT_BAND_LINE_NZ(nz_cur[c], b_hh, i)) {
+                idwt_horizontal_line_lf16_hf16(buffer_in[c][b_lh] + i * w_lh,
+                                               PRECINCT_BAND_LINE_NZ(nz_cur[c], b_hh, i) ? (buffer_in[c][b_hh] + i * w_hh) : NULL,
+                                               tmp_l0[c] + (1 + (i & 1u)) * w,
+                                               w,
+                                               shift);
+            }
+        }
+    }
+}
+
+void new_transform_component_line_rct_output_V2(const pi_component_t* const component,
+                                                int16_t* buffer_in[3][MAX_BANDS_PER_COMPONENT_NUM],
+                                                int16_t* buffer_in_prev[3][MAX_BANDS_PER_COMPONENT_NUM],
+                                                int32_t* buffer_out[3][8], uint32_t precinct_line_idx, int32_t* buffer_tmp[3],
+                                                uint32_t precinct_num, uint8_t shift, const idwt_rct_output_cfg_t* out_cfg) {
+    const uint64_t all_nz[3] = {~(uint64_t)0, ~(uint64_t)0, ~(uint64_t)0};
+    new_transform_component_line_rct_output_V2_masked(
+        component, buffer_in, buffer_in_prev, buffer_out, precinct_line_idx, buffer_tmp, precinct_num, shift, out_cfg, all_nz, all_nz);
+}
+
+/* Interior V2 inverse DWT fused with 10-bit linear scaling and V210 packing across components 0..2.
+ * Each 2-line pair (odd + even) is produced directly into the L1-hot tmp_u16 scratch (4 * w uint16_t)
+ * via idwt_horiz_lf32_hf16_vert_output_16bit (skipping intermediate int32 lf_l0 and odd/even line
+ * memory traffic) and packed immediately into the V210 output rows. Leaves buffer_out[c] (out2) and
+ * tmp_l0[c] (alternating HF horizontal lines) identical to transform_component_line_V2_Hx_impl(). */
+void new_transform_component_line_v210_output_V2_masked(const pi_component_t components[3],
+                                                        int16_t* buffer_in[3][MAX_BANDS_PER_COMPONENT_NUM],
+                                                        int16_t* buffer_in_prev[3][MAX_BANDS_PER_COMPONENT_NUM],
+                                                        int32_t* buffer_out[3][8], uint32_t precinct_line_idx,
+                                                        int32_t* buffer_tmp[3], uint32_t precinct_num, uint8_t shift,
+                                                        const idwt_v210_output_cfg_t* out_cfg, uint16_t* tmp_u16,
+                                                        const uint64_t nz_cur[3], const uint64_t nz_prev[3]) {
+    const uint32_t w = components[0].width;
+    const uint32_t w_c_chroma = w / 2;
+    assert((w & 1u) == 0 && w >= 4u && precinct_line_idx > 0 && precinct_line_idx < (precinct_num - 1));
+
+    int32_t* V1_buf[3][4];
+    int32_t* tmp_l0[3];
+    for (uint32_t c = 0; c < 3; c++) {
+        const pi_component_t* const comp = &components[c];
+        const uint32_t w_c = comp->width;
+        const uint32_t V1_len = (w_c / 2) + (w_c & 1);
+        const uint32_t idwt_idx = (uint32_t)(comp->decom_h - 1);
+        assert(comp->decom_v == 2 && comp->decom_h >= 2);
+        int32_t* tmp_v1 = buffer_tmp[c] + 3 * V1_len;
+        V1_buf[c][0] = tmp_v1 + ((2 * precinct_line_idx + 0) % 4) * V1_len;
+        V1_buf[c][1] = tmp_v1 + ((2 * precinct_line_idx + 1) % 4) * V1_len;
+        V1_buf[c][2] = tmp_v1 + ((2 * precinct_line_idx + 2) % 4) * V1_len;
+        V1_buf[c][3] = tmp_v1 + ((2 * precinct_line_idx + 3) % 4) * V1_len;
+        transform_component_line_V1_Hx_impl(comp,
+                                            buffer_in[c],
+                                            V1_buf[c],
+                                            precinct_line_idx,
+                                            buffer_tmp[c],
+                                            precinct_num,
+                                            idwt_idx,
+                                            V1_len,
+                                            shift,
+                                            nz_cur[c],
+                                            nz_prev[c]);
+        tmp_l0[c] = tmp_v1 + 4 * V1_len;
+    }
+
+    uint16_t* const dst_odd[3] = {tmp_u16, tmp_u16 + 2 * w, tmp_u16 + 3 * w};
+    uint16_t* const dst_even[3] = {tmp_u16 + w, tmp_u16 + 2 * w + w_c_chroma, tmp_u16 + 3 * w + w_c_chroma};
+
+    for (uint32_t i = 0; i < 2; i++) {
+        for (uint32_t c = 0; c < 3; c++) {
+            const pi_component_t* const comp = &components[c];
+            const uint32_t w_c = comp->width;
+            const uint32_t b_hl = comp->bands_num - 3;
+            const uint32_t b_lh = comp->bands_num - 2;
+            const uint32_t b_hh = comp->bands_num - 1;
+            const uint32_t w_hl = comp->bands[b_hl].width;
+            int32_t* h0 = tmp_l0[c] + (1 + (i & 1u)) * w_c;
+            int32_t* h1 = tmp_l0[c] + (1 + ((i + 1u) & 1u)) * w_c;
+
+            const uint32_t hl_nz = i ? (uint32_t)PRECINCT_BAND_LINE_NZ(nz_cur[c], b_hl, 0)
+                                     : (uint32_t)PRECINCT_BAND_LINE_NZ(nz_prev[c], b_hl, 1);
+            const uint32_t hf0_nz = (uint32_t)(PRECINCT_BAND_LINE_NZ(nz_prev[c], b_lh, i) |
+                                               PRECINCT_BAND_LINE_NZ(nz_prev[c], b_hh, i));
+            const uint32_t hf1_nz = i
+                ? (uint32_t)(PRECINCT_BAND_LINE_NZ(nz_cur[c], b_lh, 0) | PRECINCT_BAND_LINE_NZ(nz_cur[c], b_hh, 0))
+                : (uint32_t)(PRECINCT_BAND_LINE_NZ(nz_prev[c], b_lh, 1) | PRECINCT_BAND_LINE_NZ(nz_prev[c], b_hh, 1));
+
+            const int16_t* const hf_lf_arg = hl_nz ? (i ? buffer_in[c][b_hl] : (buffer_in_prev[c][b_hl] + w_hl)) : NULL;
+            const int32_t* vhf0 = h0;
+            const int32_t* vhf1 = h1;
+            if (!hf0_nz && !hf1_nz) {
+                vhf0 = NULL;
+                vhf1 = NULL;
+            }
+            else {
+                if (!hf0_nz) {
+                    memset(h0, 0, (size_t)w_c * sizeof(int32_t));
+                }
+                if (!hf1_nz) {
+                    memset(h1, 0, (size_t)w_c * sizeof(int32_t));
+                }
+            }
+
+            if (idwt_horiz_lf32_hf16_vert_output_16bit != NULL) {
+                idwt_horiz_lf32_hf16_vert_output_16bit(V1_buf[c][i + 1],
+                                                       hf_lf_arg,
+                                                       vhf0,
+                                                       vhf1,
+                                                       buffer_out[c][2 * i],
+                                                       buffer_out[c][2 * i + 2],
+                                                       dst_odd[c],
+                                                       dst_even[c],
+                                                       w_c,
+                                                       shift,
+                                                       out_cfg->bw,
+                                                       10,
+                                                       0);
+            }
+            else {
+                idwt_horizontal_line_lf32_hf16(V1_buf[c][i + 1], hf_lf_arg, tmp_l0[c], w_c, shift);
+                idwt_vertical_line_output_16bit(tmp_l0[c],
+                                                vhf0,
+                                                vhf1,
+                                                buffer_out[c][2 * i],
+                                                buffer_out[c][2 * i + 2],
+                                                dst_odd[c],
+                                                dst_even[c],
+                                                w_c,
+                                                out_cfg->bw,
+                                                10,
+                                                0);
+            }
+        }
+
+        uint8_t* const row_odd = (uint8_t*)out_cfg->out_buf + (size_t)(out_cfg->first_line + 2 * i) * out_cfg->row_bytes;
+        uint8_t* const row_even = row_odd + out_cfg->row_bytes;
+        convert_planar_to_packed_v210(dst_odd[0], dst_odd[1], dst_odd[2], row_odd, w);
+        convert_planar_to_packed_v210(dst_even[0], dst_even[1], dst_even[2], row_even, w);
+
+        for (uint32_t c = 0; c < 3; c++) {
+            const pi_component_t* const comp = &components[c];
+            const uint32_t w_c = comp->width;
+            const uint32_t b_lh = comp->bands_num - 2;
+            const uint32_t b_hh = comp->bands_num - 1;
+            if (PRECINCT_BAND_LINE_NZ(nz_cur[c], b_lh, i) | PRECINCT_BAND_LINE_NZ(nz_cur[c], b_hh, i)) {
+                idwt_horizontal_line_lf16_hf16(
+                    buffer_in[c][b_lh] + i * comp->bands[b_lh].width,
+                    PRECINCT_BAND_LINE_NZ(nz_cur[c], b_hh, i) ? (buffer_in[c][b_hh] + i * comp->bands[b_hh].width) : NULL,
+                    tmp_l0[c] + (1 + (i & 1u)) * w_c,
+                    w_c,
+                    shift);
+            }
         }
     }
 }
@@ -832,7 +1039,8 @@ static void transform_component_line_V1_Hx_recalc_impl(const pi_component_t* con
         if (hf0_nz) {
             int16_t* buf_hf_1 = buffer_in_prev_2[idwt_idx + 1];
             int16_t* buf_hf_2 = buffer_in_prev_2[idwt_idx + 2];
-            idwt_horizontal_line_lf16_hf16(buf_hf_1, buf_hf_2, hf_0, len, shift);
+            idwt_horizontal_line_lf16_hf16(
+                buf_hf_1, PRECINCT_BAND_LINE_NZ(nz_prev_2, idwt_idx + 2, 0) ? buf_hf_2 : NULL, hf_0, len, shift);
         }
         else {
             memset(hf_0, 0, (size_t)len * sizeof(int32_t));
@@ -843,7 +1051,8 @@ static void transform_component_line_V1_Hx_recalc_impl(const pi_component_t* con
     if (hf1_nz) {
         int16_t* buf_hf_3 = buffer_in_prev_1[idwt_idx + 1];
         int16_t* buf_hf_4 = buffer_in_prev_1[idwt_idx + 2];
-        idwt_horizontal_line_lf16_hf16(buf_hf_3, buf_hf_4, hf_1, len, shift);
+        idwt_horizontal_line_lf16_hf16(
+            buf_hf_3, PRECINCT_BAND_LINE_NZ(nz_prev_1, idwt_idx + 2, 0) ? buf_hf_4 : NULL, hf_1, len, shift);
     }
     else {
         memset(hf_1, 0, (size_t)len * sizeof(int32_t));
@@ -915,7 +1124,8 @@ static void transform_component_line_V2_Hx_recalc_impl(const pi_component_t* con
             if (p2_hf1_nz) {
                 int16_t* hf_hf_l1 = buffer_in_prev_2[b_hh] + component->bands[b_hh].width;
                 int16_t* lf_hf_l1 = buffer_in_prev_2[b_lh] + component->bands[b_lh].width;
-                idwt_horizontal_line_lf16_hf16(lf_hf_l1, hf_hf_l1, hf_l1, component->width, shift);
+                idwt_horizontal_line_lf16_hf16(
+                    lf_hf_l1, PRECINCT_BAND_LINE_NZ(nz_prev_2, b_hh, 1) ? hf_hf_l1 : NULL, hf_l1, component->width, shift);
             }
             else {
                 memset(hf_l1, 0, (size_t)component->width * sizeof(int32_t));
@@ -925,7 +1135,8 @@ static void transform_component_line_V2_Hx_recalc_impl(const pi_component_t* con
         if (p1_hf0_nz) {
             int16_t* hf_hf_l0 = buffer_in_prev_1[b_hh];
             int16_t* lf_hf_l0 = buffer_in_prev_1[b_lh];
-            idwt_horizontal_line_lf16_hf16(lf_hf_l0, hf_hf_l0, hf_l0, component->width, shift);
+            idwt_horizontal_line_lf16_hf16(
+                lf_hf_l0, PRECINCT_BAND_LINE_NZ(nz_prev_1, b_hh, 0) ? hf_hf_l0 : NULL, hf_l0, component->width, shift);
         }
         else {
             memset(hf_l0, 0, (size_t)component->width * sizeof(int32_t));
@@ -937,7 +1148,8 @@ static void transform_component_line_V2_Hx_recalc_impl(const pi_component_t* con
     if (p1_hf1_nz) {
         int16_t* hf_hf_l1 = buffer_in_prev_1[b_hh] + 1 * component->bands[b_hh].width;
         int16_t* lf_hf_l1 = buffer_in_prev_1[b_lh] + 1 * component->bands[b_lh].width;
-        idwt_horizontal_line_lf16_hf16(lf_hf_l1, hf_hf_l1, hf_l1, component->width, shift);
+        idwt_horizontal_line_lf16_hf16(
+            lf_hf_l1, PRECINCT_BAND_LINE_NZ(nz_prev_1, b_hh, 1) ? hf_hf_l1 : NULL, hf_l1, component->width, shift);
     }
 }
 

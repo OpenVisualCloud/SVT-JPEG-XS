@@ -298,7 +298,7 @@ static INLINE void fbw_init(fast_bit_writer_t* w, bitstream_writer_t* bitstream)
 
 /* len is at most fifty-six, zero included; value carries len significant
  * positions on the right. */
-static INLINE void fbw_put(fast_bit_writer_t* w, uint64_t value, uint32_t len) {
+static SVT_ALWAYS_INLINE void fbw_put(fast_bit_writer_t* w, uint64_t value, uint32_t len) {
     assert(len <= 56);
     w->acc = (w->acc << len) | value;
     w->nbits += len;

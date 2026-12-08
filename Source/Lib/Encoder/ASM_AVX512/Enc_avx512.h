@@ -14,6 +14,10 @@ extern "C" {
 #endif
 
 void dwt_horizontal_line_avx512(int32_t* out_lf, int32_t* out_hf, const int32_t* in, uint32_t len);
+void dwt_horizontal_line_out16_both_avx512(uint16_t* out_lf_16, uint16_t* out_hf_16, const int32_t* in, uint32_t len,
+                                           int32_t shift, int32_t offset);
+void dwt_horizontal_line_out16_hf_avx512(int32_t* out_lf, uint16_t* out_hf_16, const int32_t* in, uint32_t len, int32_t shift,
+                                         int32_t offset);
 void linear_input_scaling_line_8bit_avx512(const uint8_t* src, int32_t* dst, uint32_t w, uint8_t shift, int32_t offset);
 void linear_input_scaling_line_16bit_avx512(const uint16_t* src, int32_t* dst, uint32_t w, uint8_t shift, int32_t offset,
                                             uint8_t bit_depth);
@@ -52,6 +56,17 @@ void transform_vertical_loop_lf_hf_hf_line_x_rct_diff_8bit_avx512(uint32_t width
                                                                   const int32_t* in_hf_prev, const uint8_t* a0, const uint8_t* g0,
                                                                   const uint8_t* a1, const uint8_t* g1, const uint8_t* a2,
                                                                   const uint8_t* g2, uint8_t shift);
+void transform_vertical_loop_lf_hf_hf_line_x_rct_y_16bit_avx512(uint32_t width, int32_t* out_lf, int32_t* out_hf,
+                                                                const int32_t* in_hf_prev, const uint16_t* r0, const uint16_t* g0,
+                                                                const uint16_t* b0, const uint16_t* r1, const uint16_t* g1,
+                                                                const uint16_t* b1, const uint16_t* r2, const uint16_t* g2,
+                                                                const uint16_t* b2, uint8_t shift, int32_t offset,
+                                                                uint8_t bit_depth);
+void transform_vertical_loop_lf_hf_hf_line_x_rct_diff_16bit_avx512(uint32_t width, int32_t* out_lf, int32_t* out_hf,
+                                                                   const int32_t* in_hf_prev, const uint16_t* a0,
+                                                                   const uint16_t* g0, const uint16_t* a1, const uint16_t* g1,
+                                                                   const uint16_t* a2, const uint16_t* g2, uint8_t shift,
+                                                                   uint8_t bit_depth);
 void transform_vertical_loop_lf_hf_hf_line_last_even_avx512(uint32_t width, int32_t* out_lf, int32_t* out_hf,
                                                             const int32_t* in_hf_prev, const int32_t* line_0,
                                                             const int32_t* line_1);
@@ -67,6 +82,8 @@ void gc_histogram_16_avx512(const uint8_t* data, uint32_t width, uint16_t* hist)
 void gc_precinct_stage_scalar_avx512(uint8_t* gcli_data_ptr, uint16_t* coeff_data_ptr_16bit, uint32_t group_size, uint32_t width);
 void gc_precinct_sigflags_max_avx512(uint8_t* significance_data_max_ptr, uint8_t* gcli_data_ptr, uint32_t group_sign_size,
                                      uint32_t gcli_width);
+void gc_precinct_stage_scalar_sigflags_avx512(uint8_t* gcli_data_ptr, uint8_t* significance_data_max_ptr,
+                                              uint16_t* coeff_data_ptr_16bit, uint32_t width);
 void forward_rct_line_avx512(int32_t* comp0, int32_t* comp1, int32_t* comp2, uint32_t width);
 void linear_input_scaling_rct_8bit_avx512(const uint8_t* src0, const uint8_t* src1, const uint8_t* src2, int32_t* dst0,
                                           int32_t* dst1, int32_t* dst2, uint32_t width, uint8_t shift, int32_t offset);

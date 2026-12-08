@@ -19,6 +19,7 @@
 #ifdef ARCH_X86_64
 #include "V210_avx2.h"
 #include "V210_avx512.h"
+#include "NltDec_AVX2.h"
 #include "NltDec_avx512.h"
 #endif /* ARCH_X86_64 */
 
@@ -184,6 +185,13 @@ TEST(V210, PackAVX2) {
         GTEST_SKIP() << "no AVX2";
     }
     test_pack(convert_planar_to_packed_v210_avx2);
+}
+
+TEST(V210, OutputScalingAVX2) {
+    if (!(get_cpu_flags() & CPU_FLAGS_AVX2)) {
+        GTEST_SKIP() << "no AVX2";
+    }
+    test_output_scaling_v210(linear_output_scaling_v210_line_avx2);
 }
 
 TEST(V210, UnpackAVX512) {

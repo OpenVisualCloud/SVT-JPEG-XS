@@ -236,16 +236,23 @@ Before the wavelet transform, input samples are converted by `nlt_input_scaling_
 [Input Sample Scaling](#input-sample-scaling). For interior planar precincts with vertical decomposition 2, linear input
 scaling (`Tnlt = 0`), and no RCT, `precinct_component_calculate_dwt_V2()` fuses linear input scaling directly into the
 first vertical 5/3 lifting step (`transform_V2_Hx_precinct_input()`) on SIMD targets, avoiding intermediate scaled line
-buffers.
+buffers. On AVX2 and AVX-512, horizontal 5/3 DWT levels fuse `image_shift` directly into `dwt_horizontal_line_out16_hf()`
+(intermediate levels, writing 16-bit sign-magnitude HF and 32-bit LF) and `dwt_horizontal_line_out16_both()` (terminal
+level, writing 16-bit sign-magnitude LF and HF), eliminating the separate `image_shift()` pass over subband lines.
 
 When the reversible colour transform is enabled (RCT, ISO/IEC 21122-1 Table F.2, signalled as Cpih=1), a forward decorrelation
 step is applied to planar R, G, B samples (`COLOUR_FORMAT_PLANAR_RGB`) immediately before the wavelet transform, mirroring
-the decoder's inverse RCT step. `mct_forward_rct_prepass_planar()` (GcStageProcess.c) applies the NLT input scaling and
-forward RCT (fused into `linear_input_scaling_rct_8bit()` for 8-bit linear inputs, or `nlt_input_scaling_line()` followed
-by `forward_rct_line()` otherwise) and caches the transformed lines for the following DWT calls. This is only available in
-the Low latency threading model and only for `COLOUR_FORMAT_PLANAR_RGB` input, `COLOUR_FORMAT_PLANAR_RGBA` and packed input
-are rejected. Lossless coding with RCT is rejected for bit depths above 12, because the RCT grows the coefficient magnitude
-and the 15-bit coefficient storage has no margin left.
+the decoder's inverse RCT step. For interior V2 precincts with linear input scaling (`Tnlt = 0`) on SIMD targets, input
+scaling, forward RCT, and the first vertical 5/3 lifting step are fused directly for both 8-bit
+(`transform_V2_Hx_precinct_input_rct8()`) and 9-12 bit (`transform_V2_Hx_precinct_input_rct16()`, using
+`transform_vertical_loop_lf_hf_hf_line_x_rct_{y,diff}_16bit_{avx2,avx512}`) inputs, avoiding intermediate scaled/RCT line
+buffers. For V0/V1, boundary precincts, non-linear NLT, MSB-aligned inputs, or bit depths above 12,
+`mct_forward_rct_prepass_planar()` (GcStageProcess.c) applies the NLT input scaling and forward RCT (fused into
+`linear_input_scaling_rct_8bit()` for 8-bit linear inputs, or `nlt_input_scaling_line()` followed by `forward_rct_line()`
+otherwise) and caches the transformed lines for the following DWT calls. This is only available in the Low latency threading
+model and only for `COLOUR_FORMAT_PLANAR_RGB` input, `COLOUR_FORMAT_PLANAR_RGBA` and packed input are rejected. Lossless
+coding with RCT is rejected for bit depths above 12, because the RCT grows the coefficient magnitude and the 15-bit
+coefficient storage has no margin left.
 
 In the Low latency profile, since wavelet transformation runs across slice boundaries and slices are encoded independently,
 some precalculations are done to the first precinct in each slice to be used in the next precinct decomposition
@@ -259,7 +266,8 @@ group coding stage has three steps:
 
 1) Transform the dwt coefficients (some positive and some negative) into signbit(most significant bit) + abs(dwt)
 2) Generate the gc code per group. If gc_group_size = 4, gc_code = the most significant non-zero bit position of (abs(dwt1) | abs(dwt2) | abs(dwt3) | abs(dwt4))
-3) Signal the non-zero coefficients for the gc code generated in the step2.
+3) Signal the non-zero coefficients for the gc code generated in the step2. When significance coding is enabled, AVX2 and
+   AVX-512 fuse step 2 and the per-significance-group maximum into `gc_precinct_stage_scalar_sigflags()`.
 
 ### Precinct Rate Control
 
@@ -313,9 +321,10 @@ guarded writer is used. Both give the same stream.
 #### GCLI unary codes
 
 With the zero prediction mode every GCLI above GTLI is written as a unary code, `vlc_put_unary_fast()` in the
-`pack_bitplane_count_*()` functions (PackPrecinct.c). On AVX2 and AVX-512, groups of 8 (or 16 for non-significance bands
-with `gtli > 0`, using unsigned saturating prefix sums) are combined in SIMD into a single `fbw_put()` call whenever their
-total length is at most 56 bits. The worst case of a line is 4 bytes per code (`VLC_UNARY_MAX_BYTES`).
+`pack_bitplane_count_*()` functions (PackPrecinct.c). On AVX2 and AVX-512, groups of 8 or 16 GCLIs (for both significance
+and non-significance bands, using unsigned saturating prefix sums and inlined `fbw_put()`) are combined in SIMD into a single
+`fbw_put()` call whenever their total length is at most 56 bits. The worst case of a line is 4 bytes per code
+(`VLC_UNARY_MAX_BYTES`).
 
 #### Group data
 
@@ -344,8 +353,9 @@ The coding tools below are configured in `encoder_init_configuration()` (EncHand
 packet by the precinct rate control (RateControl.c), which selects the cheapest enabled method.
 
 - Significance coding: `coding_significance` (default 1) enables the significance coding method. Group coding precomputes
-  the maximum GCLI per significance group (`gc_precinct_sigflags_max()`) so that rate control can compare the cost with and
-  without significance flags for each band.
+  the maximum GCLI per significance group (fused with GCLI computation in `gc_precinct_stage_scalar_sigflags()` on AVX2 and
+  AVX-512, or via `gc_precinct_sigflags_max()` otherwise) so that rate control can compare the cost with and without
+  significance flags for each band.
 - Vertical prediction: `coding_vertical_prediction_mode` 0 disables vertical prediction of GCLIs, 1 enables it with runs
   of zero prediction residuals (`METHOD_PRED_ZERO_RESIDUAL`, Rm=0) and 2 with runs of zero coefficients
   (`METHOD_PRED_ZERO_COEFFICIENTS`, Rm=1). The first band line is predicted from the last line of the previous precinct of the

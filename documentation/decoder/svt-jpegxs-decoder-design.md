@@ -114,14 +114,15 @@ This stage is slice based. It reads the slice header, loops over precincts to un
 inverse transform it. Precinct decoding is described in details in the decoder algorithms section.
 
 The reversible colour transform (RCT, Cpih=1) is applied per precinct, in the same stage as the IDWT. For interior V2
-precincts with linear output scaling (`Tnlt = 0`) on AVX2 and AVX-512, `new_transform_component_line_rct_output_V2()` fuses
-the vertical 5/3 IDWT, inverse RCT, and linear output scaling across components 0-2 directly into the output picture while
-updating the vertical IDWT carry-over rows (`out2`), avoiding an intermediate scratch copy. For V0/V1, boundary precincts,
-non-linear NLT, or targets without the fused kernel, each finished line of components 0-2 is copied to a scratch buffer, the
-inverse RCT is applied there and the line is written to the output picture (the copy preserves the IDWT line buffers read by
-the next precinct). Both paths require components 0-2 to be wavelet transformed and to have the same size, decomposition
-levels and precinct height. RCT streams from the SVT-JPEGXS encoder always meet these conditions. The output components are
-R, G, B(, A), and the decoder reports such streams as `COLOUR_FORMAT_PLANAR_RGB` (`COLOUR_FORMAT_PLANAR_RGBA`).
+precincts with linear output scaling (`Tnlt = 0`) on AVX2 and AVX-512, `new_transform_component_line_rct_output_V2_masked()`
+fuses the horizontal `lf32_hf16` IDWT, vertical 5/3 IDWT, inverse RCT, and linear output scaling (both 8-bit and 16-bit,
+with per-component `NULL` HF/HF0 skipping) across components 0-2 directly into the output picture while updating the vertical
+IDWT carry-over rows (`out2`), avoiding intermediate scratch copies. For V0/V1, boundary precincts, non-linear NLT, or targets
+without the fused kernel, each finished line of components 0-2 is copied to a scratch buffer, the inverse RCT is applied
+there and the line is written to the output picture (the copy preserves the IDWT line buffers read by the next precinct).
+Both paths require components 0-2 to be wavelet transformed and to have the same size, decomposition levels and precinct
+height. RCT streams from the SVT-JPEGXS encoder always meet these conditions. The output components are R, G, B(, A), and the
+decoder reports such streams as `COLOUR_FORMAT_PLANAR_RGB` (`COLOUR_FORMAT_PLANAR_RGBA`).
 
 ### Final Stage
 
@@ -266,9 +267,12 @@ decoder RTCD asks the host directly (`host_has_avx512_vbmi2()`). The C tier, and
 decoder leaves, use the scalar reader. If the run decoder finds a corrupt code, the line is decoded again from its start
 by the scalar reader, so the result and the error are the same as without the run decoder.
 
-With significance coding, the groups of 8 GCLIs that are not significant have no codes in the stream, and the codes of
-the significant groups follow each other. So they are decoded in one run into the start of the line, then moved to
-their groups from the last group down, and the groups that are not significant are filled with GTLI.
+With significance coding, `unpack_gclis_significance()` unpacks 8 significance flags per iteration via a carry-free SWAR
+byte-spread multiply. Because groups of 8 GCLIs that are not significant have no codes in the stream and the codes of
+significant groups follow each other, both zero-prediction and vertical-prediction (`unpack_verical_pred_gclis_{no_,}significance()`)
+decode the unary codes in one SIMD run (`unpack_gclis_unary_run()`) into the start of the line, scatter them back to their
+significant groups while filling non-significant groups with GTLI, and (for vertical prediction) reconstruct GCLIs via
+`vpred_reconstruct_gclis()`.
 
 ### Data Calculation for Precinct
 
@@ -285,16 +289,21 @@ bit-plane transpose:
 
 - AVX2 + BMI2 + POPCNT (`unpack_data_avx2_bmi2()`): spreads each active group with 4 GPR `PEXT` instructions; on hosts
   with GFNI (`unpack_data_avx2_gfni()`), dense 32-group chunks use branchless 256-bit VEX `VGF2P8AFFINEQB` 4-group
-  bit-transposes while sparse chunks fall back to `PEXT`.
+  bit-transposes while sparse chunks fall back to `PEXT`, zeroing inactive groups inline without an upfront `memset`.
 - AVX-512 + BMI2 + POPCNT + GFNI + AVX512_VBMI/VBMI2 (`unpack_data_avx512_gfni()`): computes 8-group nibble offsets via
   a 128-bit `VPSLLDQ` prefix sum, extracts and byte-swaps all 8 groups from a single 64-byte load via `VPERMB` (falling
   back to `VPGATHERDQ` on wide or buffer-tail chunks), and transposes with 512-bit `VGF2P8AFFINEQB` when at least 2 of 8
-  groups are active, falling back to `PEXT` on sparser blocks. Gated on `host_has_gfni() && host_has_avx512_vbmi2()`.
+  groups are active, falling back to `PEXT` on sparser blocks and zeroing inactive groups inline without an upfront
+  `memset`. Gated on `host_has_gfni() && host_has_avx512_vbmi2()`.
 
-When signs are coded inline with the data (`Fs = 0`) and deadzone quantization is active (`Qpih = 0`), `unpack_precinct()`
-dispatches the fused `unpack_data_dequant_inv_sign()` kernel (`*_avx512_gfni`, `*_avx2_gfni`, or `*_avx2_bmi2`), performing
-deadzone dequantization and `inv_sign` while the unpacked coefficients are still in registers or L1 cache, and `Decoder.c`
-skips the separate `inv_precinct_calculate_data()` pass.
+When deadzone quantization is active (`Qpih = 0`), `unpack_precinct()` fuses deadzone dequantization and `inv_sign` into the
+unpack pass so `Decoder.c` skips the separate `inv_precinct_calculate_data()` pass:
+
+- Inline signs (`Fs = 0`): dispatches `unpack_data_dequant_inv_sign()` (`*_avx512_gfni`, `*_avx2_gfni`, or `*_avx2_bmi2`),
+  dequantizing and restoring two's-complement signs while unpacked coefficients are still in registers or L1 cache.
+- Sign sub-packets (`Fs = 1`): skips sign unpacking on zero-data band lines (`!band_nz_mask`) and dispatches
+  `unpack_sign_dequant_inv_sign()` (`*_avx512` or `*_avx2_bmi2`) on non-zero lines to unpack signs via `PDEP` and apply
+  deadzone dequantization and `inv_sign` in one pass.
 
 ### IDWT [Inverse transform Precinct]
 
@@ -313,11 +322,12 @@ width makes them.
 
 During `unpack_precinct()`, a per-component 64-bit non-zero bitmask (`band_nz_mask`, bit `4 * band + line_idx`) is
 recorded at zero extra cost from whether data bits were consumed for each band line, and aggregated per precinct line
-into `precinct_band_nz_mask` (default-initialized to all-ones). On non-RCT paths, `DwtDecoder.c` (`*_masked` entry
-points) uses these masks to skip `idwt_horizontal_line_lf16_hf16` when both LH and HH lines are all-zero and passes
-`NULL` HF pointers into `idwt_horizontal_line_lf32_hf16`, `idwt_vertical_line`, `idwt_vertical_line_output_*`, and the
-fused `idwt_horiz_lf32_hf16_vert_output_*` kernels so C, NEON, AVX2, and AVX-512 take specialized zero-HF fast paths
-(100% bit-exact). Fused V2 RCT mode passes `~0ULL` to keep its HF ring buffers unconditionally populated.
+into `precinct_band_nz_mask` (default-initialized to all-ones; `decom_v == 0` reads only the current precinct's mask).
+Across planar, V210, and fused V2 RCT paths, `DwtDecoder.c` (`*_masked` entry points) uses these masks to skip
+`idwt_horizontal_line_lf16_hf16` when both LH and HH lines are all-zero and passes `NULL` HF pointers into
+`idwt_horizontal_line_lf16_hf16`, `idwt_horizontal_line_lf32_hf16`, `idwt_vertical_line`, `idwt_vertical_line_output_*`,
+`idwt_horiz_lf32_hf16_vert_output_*`, and `idwt_horiz_lf32_hf16_vert_rct_output_{8,16}bit` so C, NEON, AVX2, and AVX-512
+take specialized zero-HF fast paths (100% bit-exact).
 
 ### MCT [Multiple component transformations]
 
@@ -338,10 +348,13 @@ is silently ignored and the output stays LSB-aligned.
 
 With `output_packed_format = COLOUR_FORMAT_PACKED_V210` (10-bit 4:2:2 streams only), the per-precinct path inverse
 wavelet transforms Y, Cb and Cr precinct by precinct together, as for the per-precinct RCT, with IDWT buffers for each
-component. Each finished line of the three components goes through the linear, quadratic or extended scaling into
-16-bit lines in a scratch buffer, and `convert_planar_to_packed_v210()` (V210.c, common RTCD) packs them into the V210
-output line. The decoder writes the whole groups of each line, with 0 in the samples after the end of the line and in
-bits 30-31, and does not write the rest of the stride.
+component. For interior V2 and V1 precincts with linear output scaling (`Tnlt = 0`) on SIMD targets with fused 16-bit
+vertical output scaling (`new_transform_component_line_v210_output_V2_masked()` and the V1 fused block in `Decoder.c`),
+IDWT and linear 10-bit scaling write directly into a compact scratch buffer (`rct_tmp_buffer`) before packing with
+`convert_planar_to_packed_v210()` (V210.c, common RTCD). For V0, boundary precincts, or non-linear NLT, each finished line
+goes through `linear_output_scaling_v210_line()` (C, AVX2, and AVX-512) or per-component NLT scaling followed by
+`convert_planar_to_packed_v210()`. The decoder writes the whole groups of each line, with 0 in the samples after the end of
+the line and in bits 30-31, and does not write the rest of the stride.
 
 ## Stream Features and Decoder Options
 

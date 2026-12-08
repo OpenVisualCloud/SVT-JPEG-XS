@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "BitstreamWriter.h"
@@ -958,63 +959,75 @@ TEST(avx2_kernels, idwt_horiz_lf32_hf16_vert_rct_output_8bit) {
         }
 
         for (uint32_t bw : {8u, 20u})
-            for (uint8_t shift : {uint8_t(0), uint8_t(1), uint8_t(4), uint8_t(8)}) {
-                const int32_t* p_lf[3];
-                const int16_t* p_hf[3];
-                const int32_t* p_hf0[3];
-                const int32_t* p_hf1[3];
-                const int32_t* p_out0[3];
-                std::vector<int32_t> ref_out1[3], dummy3[3], r_out2[3], t_out2[3];
-                std::vector<uint8_t> r_o8[3], r_e8[3], t_o8[3], t_e8[3];
-                int32_t* pt_out2[3];
-                uint8_t *pt_o8[3], *pt_e8[3];
-                for (int c = 0; c < 3; ++c) {
-                    idwt_horizontal_line_lf32_hf16_c(lf_in[c].data(), hf_in[c].data(), h_out[c].data(), len, shift);
-                    p_lf[c] = lf_in[c].data();
-                    p_hf[c] = hf_in[c].data();
-                    p_hf0[c] = hf0[c].data();
-                    p_hf1[c] = hf1[c].data();
-                    p_out0[c] = out0[c].data();
-                    ref_out1[c].assign(len, 0);
-                    dummy3[c].assign(len, 0);
-                    r_out2[c].assign(len + guard, 0x112233);
-                    t_out2[c].assign(len + guard, 0x112233);
-                    r_o8[c].assign(len + guard, 0x5A);
-                    r_e8[c].assign(len + guard, 0xA5);
-                    t_o8[c].assign(len + guard, 0x5A);
-                    t_e8[c].assign(len + guard, 0xA5);
-                    int32_t* v_ptrs[4] = {out0[c].data(), ref_out1[c].data(), r_out2[c].data(), dummy3[c].data()};
-                    idwt_vertical_line_c(h_out[c].data(), hf0[c].data(), hf1[c].data(), v_ptrs, len, 0, 0, 16);
-                    pt_out2[c] = t_out2[c].data();
-                    pt_o8[c] = t_o8[c].data();
-                    pt_e8[c] = t_e8[c].data();
+            for (uint8_t shift : {uint8_t(0), uint8_t(1), uint8_t(4), uint8_t(8)})
+                for (int sparse_mode = 0; sparse_mode < 3; ++sparse_mode) {
+                    /* sparse_mode: 0 = dense, 1 = all NULL HF/HF0, 2 = mixed per-component NULL */
+                    const std::vector<int16_t> zero16(hf_len, 0);
+                    const std::vector<int32_t> zero32(len, 0);
+                    const int32_t* p_lf[3];
+                    const int16_t* p_hf[3];
+                    const int32_t* p_hf0[3];
+                    const int32_t* p_hf1[3];
+                    const int32_t* p_out0[3];
+                    std::vector<int32_t> ref_out1[3], dummy3[3], r_out2[3], t_out2[3];
+                    std::vector<uint8_t> r_o8[3], r_e8[3], t_o8[3], t_e8[3];
+                    int32_t* pt_out2[3];
+                    uint8_t *pt_o8[3], *pt_e8[3];
+                    for (int c = 0; c < 3; ++c) {
+                        const bool z_hhf = (sparse_mode == 1) || (sparse_mode == 2 && (c == 1 || c == 2));
+                        const bool z_vhf = (sparse_mode == 1) || (sparse_mode == 2 && (c == 0 || c == 2));
+                        const int16_t* ref_hhf = z_hhf ? zero16.data() : hf_in[c].data();
+                        const int32_t* ref_vhf0 = z_vhf ? zero32.data() : hf0[c].data();
+                        const int32_t* ref_vhf1 = z_vhf ? zero32.data() : hf1[c].data();
+                        idwt_horizontal_line_lf32_hf16_c(lf_in[c].data(), ref_hhf, h_out[c].data(), len, shift);
+                        p_lf[c] = lf_in[c].data();
+                        p_hf[c] = z_hhf ? NULL : hf_in[c].data();
+                        p_hf0[c] = z_vhf ? NULL : hf0[c].data();
+                        p_hf1[c] = z_vhf ? NULL : hf1[c].data();
+                        p_out0[c] = out0[c].data();
+                        ref_out1[c].assign(len, 0);
+                        dummy3[c].assign(len, 0);
+                        r_out2[c].assign(len + guard, 0x112233);
+                        t_out2[c].assign(len + guard, 0x112233);
+                        r_o8[c].assign(len + guard, 0x5A);
+                        r_e8[c].assign(len + guard, 0xA5);
+                        t_o8[c].assign(len + guard, 0x5A);
+                        t_e8[c].assign(len + guard, 0xA5);
+                        int32_t* v_ptrs[4] = {out0[c].data(), ref_out1[c].data(), r_out2[c].data(), dummy3[c].data()};
+                        idwt_vertical_line_c(h_out[c].data(), ref_vhf0, ref_vhf1, v_ptrs, len, 0, 0, 16);
+                        pt_out2[c] = t_out2[c].data();
+                        pt_o8[c] = t_o8[c].data();
+                        pt_e8[c] = t_e8[c].data();
+                    }
+                    inverse_rct_output_8bit_line_c(ref_out1[0].data(),
+                                                   ref_out1[1].data(),
+                                                   ref_out1[2].data(),
+                                                   bw,
+                                                   8,
+                                                   r_o8[0].data(),
+                                                   r_o8[1].data(),
+                                                   r_o8[2].data(),
+                                                   len);
+                    inverse_rct_output_8bit_line_c(r_out2[0].data(),
+                                                   r_out2[1].data(),
+                                                   r_out2[2].data(),
+                                                   bw,
+                                                   8,
+                                                   r_e8[0].data(),
+                                                   r_e8[1].data(),
+                                                   r_e8[2].data(),
+                                                   len);
+                    idwt_horiz_lf32_hf16_vert_rct_output_8bit_avx2(
+                        p_lf, p_hf, p_hf0, p_hf1, p_out0, pt_out2, pt_o8, pt_e8, len, shift, bw, 8);
+                    for (int c = 0; c < 3; ++c) {
+                        ASSERT_EQ(t_out2[c], r_out2[c])
+                            << "rct8 out2 c=" << c << " len=" << len << " shift=" << (int)shift << " sp=" << sparse_mode;
+                        ASSERT_EQ(t_o8[c], r_o8[c])
+                            << "rct8 odd c=" << c << " len=" << len << " shift=" << (int)shift << " sp=" << sparse_mode;
+                        ASSERT_EQ(t_e8[c], r_e8[c])
+                            << "rct8 even c=" << c << " len=" << len << " shift=" << (int)shift << " sp=" << sparse_mode;
+                    }
                 }
-                inverse_rct_output_8bit_line_c(ref_out1[0].data(),
-                                               ref_out1[1].data(),
-                                               ref_out1[2].data(),
-                                               bw,
-                                               8,
-                                               r_o8[0].data(),
-                                               r_o8[1].data(),
-                                               r_o8[2].data(),
-                                               len);
-                inverse_rct_output_8bit_line_c(r_out2[0].data(),
-                                               r_out2[1].data(),
-                                               r_out2[2].data(),
-                                               bw,
-                                               8,
-                                               r_e8[0].data(),
-                                               r_e8[1].data(),
-                                               r_e8[2].data(),
-                                               len);
-                idwt_horiz_lf32_hf16_vert_rct_output_8bit_avx2(
-                    p_lf, p_hf, p_hf0, p_hf1, p_out0, pt_out2, pt_o8, pt_e8, len, shift, bw, 8);
-                for (int c = 0; c < 3; ++c) {
-                    ASSERT_EQ(t_out2[c], r_out2[c]) << "rct out2 c=" << c << " len=" << len << " shift=" << (int)shift;
-                    ASSERT_EQ(t_o8[c], r_o8[c]) << "rct odd c=" << c << " len=" << len << " shift=" << (int)shift;
-                    ASSERT_EQ(t_e8[c], r_e8[c]) << "rct even c=" << c << " len=" << len << " shift=" << (int)shift;
-                }
-            }
     }
 }
 
@@ -1191,6 +1204,18 @@ TEST(avx2_kernels, idwt_null_hf_fast_paths) {
         }
 
         for (uint8_t shift : {uint8_t(0), uint8_t(1), uint8_t(4), uint8_t(8)}) {
+            /* idwt_horizontal_line_lf16_hf16_avx2 NULL HF */
+            std::vector<int16_t> lf16_in(lf_len);
+            for (uint32_t i = 0; i < lf_len; ++i) {
+                lf16_in[i] = static_cast<int16_t>(rnd16.random());
+            }
+            std::vector<int32_t> h16_ref(len + guard, 0x123456), h16_c(len + guard, 0x123456), h16_v(len + guard, 0x123456);
+            idwt_horizontal_line_lf16_hf16_c(lf16_in.data(), hf_len ? zero16.data() : NULL, h16_ref.data(), len, shift);
+            idwt_horizontal_line_lf16_hf16_c(lf16_in.data(), NULL, h16_c.data(), len, shift);
+            idwt_horizontal_line_lf16_hf16_avx2(lf16_in.data(), NULL, h16_v.data(), len, shift);
+            ASSERT_EQ(h16_c, h16_ref) << "h_lf16_c null len=" << len << " shift=" << (int)shift;
+            ASSERT_EQ(h16_v, h16_ref) << "h_lf16_avx2 null len=" << len << " shift=" << (int)shift;
+
             /* idwt_horizontal_line_lf32_hf16_avx2 NULL HF */
             std::vector<int32_t> h_ref(len + guard, 0x123456), h_v(len + guard, 0x123456);
             idwt_horizontal_line_lf32_hf16_c(lf_in.data(), hf_len ? zero16.data() : NULL, h_ref.data(), len, shift);
@@ -1327,6 +1352,327 @@ TEST(avx2_kernels, idwt_null_hf_fast_paths) {
                                 ASSERT_EQ(t_ev, r_ev) << "fused16 ev len=" << len << " z=" << z_hhf << z_vhf;
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST(avx2_kernels, dwt_horizontal_line_out16_both_and_hf) {
+    if (!has_avx2_popcnt()) {
+        GTEST_SKIP();
+    }
+    const uint32_t lens[] = {2, 3, 4, 15, 16, 17, 18, 19, 31, 32, 33, 34, 47, 48, 49, 63, 64, 65, 96, 120, 129, 240, 256};
+    const std::pair<int32_t, int32_t> shift_offsets[] = {{8, 128}, {8, 0}, {0, 0}, {6, 32}, {4, 8}};
+    const uint32_t guard = 16;
+
+    for (auto so : shift_offsets) {
+        const int32_t shift = so.first;
+        const int32_t offset = so.second;
+        const int32_t max_in = (shift == 0) ? 10000 : (16000 << (shift - 1));
+        svt_jxs_test_tool::SVTRandom rnd_in(-max_in, max_in);
+        svt_jxs_test_tool::SVTRandom rnd_small(-300, 300);
+        for (int pass = 0; pass < 2; ++pass) {
+            for (uint32_t len : lens) {
+                std::vector<int32_t> in(len);
+                for (uint32_t i = 0; i < len; ++i) {
+                    in[i] = (pass == 0) ? rnd_in.random() : rnd_small.random();
+                }
+                const uint32_t lf_len = (len + 1) / 2;
+                const uint32_t hf_len = len / 2;
+
+                std::vector<uint16_t> ref_lf16(lf_len + guard, 0xA5A5), tst_lf16(lf_len + guard, 0xA5A5);
+                std::vector<uint16_t> ref_hf16(hf_len + guard, 0x5A5A), tst_hf16(hf_len + guard, 0x5A5A);
+                dwt_horizontal_line_out16_both_c(ref_lf16.data(), ref_hf16.data(), in.data(), len, shift, offset);
+                dwt_horizontal_line_out16_both_avx2(tst_lf16.data(), tst_hf16.data(), in.data(), len, shift, offset);
+                ASSERT_EQ(tst_lf16, ref_lf16) << "both lf len=" << len << " shift=" << shift << " off=" << offset;
+                ASSERT_EQ(tst_hf16, ref_hf16) << "both hf len=" << len << " shift=" << shift << " off=" << offset;
+
+                std::vector<int32_t> ref_lf32(lf_len + guard, 0x55AA55), tst_lf32(lf_len + guard, 0x55AA55);
+                std::fill(ref_hf16.begin(), ref_hf16.end(), (uint16_t)0x5A5A);
+                std::fill(tst_hf16.begin(), tst_hf16.end(), (uint16_t)0x5A5A);
+                dwt_horizontal_line_out16_hf_c(ref_lf32.data(), ref_hf16.data(), in.data(), len, shift, offset);
+                dwt_horizontal_line_out16_hf_avx2(tst_lf32.data(), tst_hf16.data(), in.data(), len, shift, offset);
+                ASSERT_EQ(tst_lf32, ref_lf32) << "hf lf32 len=" << len << " shift=" << shift << " off=" << offset;
+                ASSERT_EQ(tst_hf16, ref_hf16) << "hf hf16 len=" << len << " shift=" << shift << " off=" << offset;
+
+                /* In-place aliasing check (out_lf == in), matching production Dwt.c usage. */
+                std::vector<int32_t> ref_inplace = in, tst_inplace = in;
+                std::fill(ref_hf16.begin(), ref_hf16.end(), (uint16_t)0x5A5A);
+                std::fill(tst_hf16.begin(), tst_hf16.end(), (uint16_t)0x5A5A);
+                dwt_horizontal_line_out16_hf_c(ref_inplace.data(), ref_hf16.data(), ref_inplace.data(), len, shift, offset);
+                dwt_horizontal_line_out16_hf_avx2(tst_inplace.data(), tst_hf16.data(), tst_inplace.data(), len, shift, offset);
+                ASSERT_EQ(tst_inplace, ref_inplace) << "hf inplace lf32 len=" << len << " shift=" << shift << " off=" << offset;
+                ASSERT_EQ(tst_hf16, ref_hf16) << "hf inplace hf16 len=" << len << " shift=" << shift << " off=" << offset;
+            }
+        }
+    }
+}
+
+TEST(avx2_kernels, transform_vertical_rct_16bit) {
+    if (!has_avx2_popcnt()) {
+        GTEST_SKIP();
+    }
+    svt_jxs_test_tool::SVTRandom rnd16(0, 0xFFFF);
+    svt_jxs_test_tool::SVTRandom rnd_prev(-200000, 200000);
+    const uint32_t widths[] = {1, 7, 15, 16, 17, 31, 32, 33, 64, 129};
+    const uint8_t depths[] = {9, 10, 12, 14};
+    const uint8_t shifts[] = {0, 2, 8, 10, 11};
+    const uint32_t guard = 16;
+
+    for (uint8_t bd : depths) {
+        for (uint8_t shift : shifts) {
+            const int32_t offset = (int32_t)(1u << (bd + shift - 1));
+            for (uint32_t w : widths) {
+                std::vector<uint16_t> r0(w), g0(w), b0(w), r1(w), g1(w), b1(w), r2(w), g2(w), b2(w);
+                std::vector<int32_t> prev(w);
+                for (uint32_t i = 0; i < w; ++i) {
+                    r0[i] = (uint16_t)rnd16.random();
+                    g0[i] = (uint16_t)rnd16.random();
+                    b0[i] = (uint16_t)rnd16.random();
+                    r1[i] = (uint16_t)rnd16.random();
+                    g1[i] = (uint16_t)rnd16.random();
+                    b1[i] = (uint16_t)rnd16.random();
+                    r2[i] = (uint16_t)rnd16.random();
+                    g2[i] = (uint16_t)rnd16.random();
+                    b2[i] = (uint16_t)rnd16.random();
+                    prev[i] = rnd_prev.random();
+                }
+                std::vector<int32_t> r_lf(w + guard, 0x55), t_lf(w + guard, 0x55);
+                std::vector<int32_t> r_hf(w + guard, 0xAA), t_hf(w + guard, 0xAA);
+                transform_vertical_loop_lf_hf_hf_line_x_rct_y_16bit_c(w, r_lf.data(), r_hf.data(), prev.data(), r0.data(),
+                                                                      g0.data(), b0.data(), r1.data(), g1.data(), b1.data(),
+                                                                      r2.data(), g2.data(), b2.data(), shift, offset, bd);
+                transform_vertical_loop_lf_hf_hf_line_x_rct_y_16bit_avx2(w, t_lf.data(), t_hf.data(), prev.data(), r0.data(),
+                                                                         g0.data(), b0.data(), r1.data(), g1.data(), b1.data(),
+                                                                         r2.data(), g2.data(), b2.data(), shift, offset, bd);
+                ASSERT_EQ(t_lf, r_lf) << "rct_y16 lf w=" << w << " bd=" << (int)bd << " s=" << (int)shift;
+                ASSERT_EQ(t_hf, r_hf) << "rct_y16 hf w=" << w << " bd=" << (int)bd << " s=" << (int)shift;
+
+                std::fill(r_lf.begin(), r_lf.end(), 0x55);
+                std::fill(t_lf.begin(), t_lf.end(), 0x55);
+                std::fill(r_hf.begin(), r_hf.end(), 0xAA);
+                std::fill(t_hf.begin(), t_hf.end(), 0xAA);
+                transform_vertical_loop_lf_hf_hf_line_x_rct_diff_16bit_c(
+                    w, r_lf.data(), r_hf.data(), prev.data(), b0.data(), g0.data(), b1.data(), g1.data(), b2.data(), g2.data(),
+                    shift, bd);
+                transform_vertical_loop_lf_hf_hf_line_x_rct_diff_16bit_avx2(
+                    w, t_lf.data(), t_hf.data(), prev.data(), b0.data(), g0.data(), b1.data(), g1.data(), b2.data(), g2.data(),
+                    shift, bd);
+                ASSERT_EQ(t_lf, r_lf) << "rct_diff16 lf w=" << w << " bd=" << (int)bd << " s=" << (int)shift;
+                ASSERT_EQ(t_hf, r_hf) << "rct_diff16 hf w=" << w << " bd=" << (int)bd << " s=" << (int)shift;
+            }
+        }
+    }
+}
+
+TEST(avx2_kernels, gc_precinct_stage_scalar_sigflags) {
+    if (!has_avx2_popcnt()) {
+        GTEST_SKIP();
+    }
+    setup_encoder_rtcd_internal(CPU_FLAGS_ALL);
+    svt_jxs_test_tool::SVTRandom rnd16(0, 0xFFFF);
+    const uint32_t widths[] = {1, 3, 4, 5, 31, 32, 33, 63, 64, 65, 127, 128, 129, 191, 192, 193, 256, 480, 960};
+    const uint32_t guard = 16;
+
+    for (uint32_t w : widths) {
+        std::vector<uint16_t> coeffs(w);
+        for (uint32_t i = 0; i < w; ++i) {
+            coeffs[i] = (i % 7 == 0) ? 0 : (uint16_t)rnd16.random();
+        }
+        const uint32_t gcli_w = (w + GROUP_SIZE - 1) / GROUP_SIZE;
+        const uint32_t sig_w = (gcli_w + SIGNIFICANCE_GROUP_SIZE - 1) / SIGNIFICANCE_GROUP_SIZE;
+        std::vector<uint8_t> ref_g(gcli_w + guard, 0x5A), tst_g(gcli_w + guard, 0x5A);
+        std::vector<uint8_t> ref_s(sig_w + guard, 0xA5), tst_s(sig_w + guard, 0xA5);
+
+        gc_precinct_stage_scalar_sigflags_c(ref_g.data(), ref_s.data(), coeffs.data(), w);
+        gc_precinct_stage_scalar_sigflags_avx2(tst_g.data(), tst_s.data(), coeffs.data(), w);
+        ASSERT_EQ(tst_g, ref_g) << "gcli w=" << w;
+        ASSERT_EQ(tst_s, ref_s) << "sig w=" << w;
+    }
+}
+
+TEST(avx2_kernels, idwt_horiz_lf32_hf16_vert_rct_output_16bit) {
+    if (!has_avx2_popcnt()) {
+        GTEST_SKIP();
+    }
+    svt_jxs_test_tool::SVTRandom rnd(-200000, 200000);
+    svt_jxs_test_tool::SVTRandom rnd16(-2000, 2000);
+    const uint32_t lens[] = {2, 3, 4, 15, 16, 17, 18, 31, 32, 33, 64, 65, 129};
+    const uint32_t guard = 16;
+
+    for (uint32_t len : lens) {
+        const uint32_t lf_len = (len + 1) / 2;
+        const uint32_t hf_len = len / 2;
+        std::vector<int32_t> lf_in[3], hf0[3], hf1[3], out0[3], h_out[3];
+        std::vector<int16_t> hf_in[3];
+        const std::vector<int16_t> zero16(hf_len, 0);
+        const std::vector<int32_t> zero32(len, 0);
+        for (int c = 0; c < 3; ++c) {
+            lf_in[c].resize(lf_len);
+            hf_in[c].resize(hf_len);
+            hf0[c].resize(len);
+            hf1[c].resize(len);
+            out0[c].resize(len);
+            h_out[c].resize(len);
+            for (uint32_t i = 0; i < lf_len; ++i) {
+                lf_in[c][i] = rnd.random();
+            }
+            for (uint32_t i = 0; i < hf_len; ++i) {
+                hf_in[c][i] = static_cast<int16_t>(rnd16.random());
+            }
+            for (uint32_t i = 0; i < len; ++i) {
+                hf0[c][i] = rnd.random();
+                hf1[c][i] = rnd.random();
+                out0[c][i] = rnd.random();
+            }
+        }
+
+        for (uint32_t depth : {9u, 10u, 12u, 14u, 16u})
+            for (uint32_t bw : {depth, 20u})
+                for (uint8_t msb : {uint8_t(0), uint8_t(1)})
+                    for (uint8_t shift : {uint8_t(0), uint8_t(1), uint8_t(2), uint8_t(8)})
+                        for (int sparse_mode = 0; sparse_mode < 3; ++sparse_mode) {
+                            const int32_t* p_lf[3];
+                            const int16_t* p_hf[3];
+                            const int32_t* p_hf0[3];
+                            const int32_t* p_hf1[3];
+                            const int32_t* p_out0[3];
+                            std::vector<int32_t> ref_out1[3], dummy3[3], r_out2[3], t_out2[3];
+                            std::vector<uint16_t> r_o16[3], r_e16[3], t_o16[3], t_e16[3];
+                            int32_t* pt_out2[3];
+                            uint16_t *pt_o16[3], *pt_e16[3];
+                            for (int c = 0; c < 3; ++c) {
+                                const bool z_hhf = (sparse_mode == 1) || (sparse_mode == 2 && (c == 0 || c == 2));
+                                const bool z_vhf = (sparse_mode == 1) || (sparse_mode == 2 && (c == 1 || c == 2));
+                                const int16_t* ref_hhf = z_hhf ? zero16.data() : hf_in[c].data();
+                                const int32_t* ref_vhf0 = z_vhf ? zero32.data() : hf0[c].data();
+                                const int32_t* ref_vhf1 = z_vhf ? zero32.data() : hf1[c].data();
+                                idwt_horizontal_line_lf32_hf16_c(lf_in[c].data(), ref_hhf, h_out[c].data(), len, shift);
+                                p_lf[c] = lf_in[c].data();
+                                p_hf[c] = z_hhf ? NULL : hf_in[c].data();
+                                p_hf0[c] = z_vhf ? NULL : hf0[c].data();
+                                p_hf1[c] = z_vhf ? NULL : hf1[c].data();
+                                p_out0[c] = out0[c].data();
+                                ref_out1[c].assign(len, 0);
+                                dummy3[c].assign(len, 0);
+                                r_out2[c].assign(len + guard, 0x112233);
+                                t_out2[c].assign(len + guard, 0x112233);
+                                r_o16[c].assign(len + guard, 0x5A5A);
+                                r_e16[c].assign(len + guard, 0xA5A5);
+                                t_o16[c].assign(len + guard, 0x5A5A);
+                                t_e16[c].assign(len + guard, 0xA5A5);
+                                int32_t* v_ptrs[4] = {out0[c].data(), ref_out1[c].data(), r_out2[c].data(), dummy3[c].data()};
+                                idwt_vertical_line_c(h_out[c].data(), ref_vhf0, ref_vhf1, v_ptrs, len, 0, 0, 16);
+                                pt_out2[c] = t_out2[c].data();
+                                pt_o16[c] = t_o16[c].data();
+                                pt_e16[c] = t_e16[c].data();
+                            }
+                            inverse_rct_output_16bit_line_c(ref_out1[0].data(),
+                                                            ref_out1[1].data(),
+                                                            ref_out1[2].data(),
+                                                            bw,
+                                                            depth,
+                                                            r_o16[0].data(),
+                                                            r_o16[1].data(),
+                                                            r_o16[2].data(),
+                                                            len,
+                                                            msb);
+                            inverse_rct_output_16bit_line_c(r_out2[0].data(),
+                                                            r_out2[1].data(),
+                                                            r_out2[2].data(),
+                                                            bw,
+                                                            depth,
+                                                            r_e16[0].data(),
+                                                            r_e16[1].data(),
+                                                            r_e16[2].data(),
+                                                            len,
+                                                            msb);
+                            idwt_horiz_lf32_hf16_vert_rct_output_16bit_avx2(
+                                p_lf, p_hf, p_hf0, p_hf1, p_out0, pt_out2, pt_o16, pt_e16, len, shift, bw, depth, msb);
+                            for (int c = 0; c < 3; ++c) {
+                                ASSERT_EQ(t_out2[c], r_out2[c])
+                                    << "rct16 out2 c=" << c << " len=" << len << " d=" << depth << " msb=" << (int)msb
+                                    << " s=" << (int)shift << " sp=" << sparse_mode;
+                                ASSERT_EQ(t_o16[c], r_o16[c])
+                                    << "rct16 odd c=" << c << " len=" << len << " d=" << depth << " msb=" << (int)msb
+                                    << " s=" << (int)shift << " sp=" << sparse_mode;
+                                ASSERT_EQ(t_e16[c], r_e16[c])
+                                    << "rct16 even c=" << c << " len=" << len << " d=" << depth << " msb=" << (int)msb
+                                    << " s=" << (int)shift << " sp=" << sparse_mode;
+                            }
+                        }
+    }
+}
+
+TEST(avx2_kernels, unpack_sign_dequant_inv_sign) {
+    const CPU_FLAGS req = CPU_FLAGS_AVX2 | CPU_FLAGS_BMI2 | CPU_FLAGS_POPCNT;
+    if ((get_cpu_flags() & req) != req) {
+        GTEST_SKIP();
+    }
+    svt_jxs_test_tool::SVTRandom rnd(0, 0xFFFF);
+    const uint32_t widths[] = {1, 3, 4, 15, 16, 17, 31, 32, 33, 63, 64, 65, 128, 257};
+    const uint32_t guard = 16;
+
+    std::vector<uint8_t> raw_bits(256);
+    for (size_t i = 0; i < raw_bits.size(); ++i) {
+        raw_bits[i] = static_cast<uint8_t>(rnd.random() & 0xFFu);
+    }
+
+    for (uint8_t gtli : {uint8_t(0), uint8_t(1), uint8_t(5), uint8_t(11), uint8_t(15)}) {
+        for (uint32_t w : widths) {
+            const uint32_t n_groups = (w + GROUP_SIZE - 1) / GROUP_SIZE;
+            std::vector<uint8_t> gclis(n_groups, 15);
+            for (uint8_t init_bits : {uint8_t(0), uint8_t(3), uint8_t(7)}) {
+                for (uint8_t leftover : {uint8_t(0), uint8_t(1), uint8_t(3)}) {
+                    std::vector<uint16_t> ref(w + guard, 0xBEEF), tst(w + guard, 0xBEEF);
+                    const uint16_t clear_low = (gtli > 0) ? static_cast<uint16_t>(0xFFFFu << gtli) : 0xFFFFu;
+                    uint32_t nz_count = 0;
+                    for (uint32_t i = 0; i < w; ++i) {
+                        uint16_t v = 0;
+                        if ((rnd.random() & 3) != 0) {
+                            v = static_cast<uint16_t>(rnd.random() & 0x7FFFu) & clear_low;
+                        }
+                        if (v) {
+                            nz_count++;
+                        }
+                        ref[i] = tst[i] = v;
+                    }
+                    bitstream_reader_t bs_ref, bs_tst;
+                    bitstream_reader_init(&bs_ref, raw_bits.data(), raw_bits.size());
+                    bitstream_reader_init(&bs_tst, raw_bits.data(), raw_bits.size());
+                    bs_ref.bits_used = init_bits;
+                    bs_tst.bits_used = init_bits;
+                    int32_t left_ref = 10000, left_tst = 10000;
+
+                    SvtJxsErrorType_t e_ref = unpack_sign_c(&bs_ref, ref.data(), w, GROUP_SIZE, leftover, &left_ref);
+                    ASSERT_EQ(e_ref, SvtJxsErrorNone);
+                    dequant_c(ref.data(), w, gclis.data(), GROUP_SIZE, gtli, QUANT_TYPE_DEADZONE);
+                    inv_sign_c(ref.data(), w);
+
+                    SvtJxsErrorType_t e_tst =
+                        unpack_sign_dequant_inv_sign_avx2_bmi2(&bs_tst, tst.data(), w, GROUP_SIZE, gtli, leftover, &left_tst);
+                    ASSERT_EQ(e_tst, SvtJxsErrorNone);
+                    ASSERT_EQ(tst, ref) << "gtli=" << (int)gtli << " w=" << w << " ib=" << (int)init_bits
+                                        << " lo=" << (int)leftover;
+                    ASSERT_EQ(bs_tst.offset, bs_ref.offset);
+                    ASSERT_EQ(bs_tst.bits_used, bs_ref.bits_used);
+                    ASSERT_EQ(left_tst, left_ref);
+
+                    if (nz_count > 0) {
+                        bitstream_reader_t bs_short;
+                        bitstream_reader_init(&bs_short, raw_bits.data(), raw_bits.size());
+                        bs_short.bits_used = init_bits;
+                        int32_t left_short = static_cast<int32_t>(nz_count) - 1;
+                        std::vector<uint16_t> tmp(w + guard, 0xBEEF);
+                        std::copy(ref.begin(), ref.begin() + w, tmp.begin());
+                        for (uint32_t i = 0; i < w; ++i) {
+                            tmp[i] = (ref[i] != 0) ? 0x0100u : 0u;
+                        }
+                        SvtJxsErrorType_t e_short = unpack_sign_dequant_inv_sign_avx2_bmi2(
+                            &bs_short, tmp.data(), w, GROUP_SIZE, gtli, leftover, &left_short);
+                        ASSERT_EQ(e_short, SvtJxsErrorDecoderInvalidBitstream);
                     }
                 }
             }

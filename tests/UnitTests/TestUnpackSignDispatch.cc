@@ -27,20 +27,26 @@ TEST(unpack_sign, dispatch) {
         CPU_FLAGS_BMI2 | CPU_FLAGS_POPCNT;
     const auto avx2_tier = (host & avx2_kernel) == avx2_kernel ? unpack_sign_avx2_bmi2 : unpack_sign_c;
     const auto avx512_tier = (host & avx512_kernel) == avx512_kernel ? unpack_sign_avx512 : avx2_tier;
+    const auto avx2_fused = (host & avx2_kernel) == avx2_kernel ? unpack_sign_dequant_inv_sign_avx2_bmi2 : nullptr;
+    const auto avx512_fused = (host & avx512_kernel) == avx512_kernel ? unpack_sign_dequant_inv_sign_avx512 : avx2_fused;
 
     setup_decoder_rtcd_internal(CPU_FLAGS_C);
     EXPECT_EQ(unpack_sign, unpack_sign_c) << "C";
+    EXPECT_EQ(unpack_sign_dequant_inv_sign, nullptr) << "C fused";
 
     /* Every tier below AVX2 */
     setup_decoder_rtcd_internal(CPU_FLAGS_AVX2 - 1);
     EXPECT_EQ(unpack_sign, unpack_sign_c) << "up to AVX";
+    EXPECT_EQ(unpack_sign_dequant_inv_sign, nullptr) << "up to AVX fused";
 
     /* The AVX2 tier, without AVX-512 */
     setup_decoder_rtcd_internal(CPU_FLAGS_AVX512F - 1);
     EXPECT_EQ(unpack_sign, avx2_tier) << "up to AVX2";
+    EXPECT_EQ(unpack_sign_dequant_inv_sign, avx2_fused) << "up to AVX2 fused";
 
     /* Every tier: AVX-512 on a host that has it */
     setup_decoder_rtcd_internal(CPU_FLAGS_ALL);
     EXPECT_EQ(unpack_sign, avx512_tier) << "all";
+    EXPECT_EQ(unpack_sign_dequant_inv_sign, avx512_fused) << "all fused";
 }
 #endif /* ARCH_X86_64 */

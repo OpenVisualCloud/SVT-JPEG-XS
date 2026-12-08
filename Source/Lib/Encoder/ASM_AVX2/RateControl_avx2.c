@@ -6,6 +6,7 @@
 #include <immintrin.h>
 #include "RateControl_avx2.h"
 #include "rate_control_helper_avx2.h"
+#include "GcStageProcess.h"
 #include "encoder_dsp_rtcd.h"
 #include "Codestream.h"
 #include "EncDec.h"
@@ -166,7 +167,7 @@ void gc_precinct_stage_scalar_avx2(uint8_t *gcli_data_ptr, uint16_t *coeff_data_
         uint32_t line_groups_leftover = leftover % GROUP_SIZE;
 
         if (line_groups_num) {
-            gc_precinct_stage_scalar_loop(line_groups_num, coeff_data_ptr_16bit, gcli_data_ptr);
+            gc_precinct_stage_scalar_loop_c(line_groups_num, coeff_data_ptr_16bit, gcli_data_ptr);
         }
 
         if (line_groups_leftover) {
@@ -180,6 +181,114 @@ void gc_precinct_stage_scalar_avx2(uint8_t *gcli_data_ptr, uint16_t *coeff_data_
             gcli_data_ptr[0] = (uint8_t)svt_log2_32_fast((uint32_t)merge_or); //MSB
             assert(gcli_data_ptr[0] <= TRUNCATION_MAX);
         }
+    }
+}
+
+static SVT_ALWAYS_INLINE __m256i gc_64coeffs_to_exp16_avx2(const uint16_t *coeff_ptr, __m256i perm, __m256i one, __m256i zero) {
+    __m256i merge_or_0 = _mm256_loadu_si256((const __m256i *)(coeff_ptr + 0));
+    __m256i merge_or_1 = _mm256_loadu_si256((const __m256i *)(coeff_ptr + 16));
+    __m256i merge_or_2 = _mm256_loadu_si256((const __m256i *)(coeff_ptr + 32));
+    __m256i merge_or_3 = _mm256_loadu_si256((const __m256i *)(coeff_ptr + 48));
+
+    __m256i a0 = _mm256_unpacklo_epi32(merge_or_0, merge_or_1);
+    __m256i a1 = _mm256_unpackhi_epi32(merge_or_0, merge_or_1);
+    __m256i a2 = _mm256_unpacklo_epi32(merge_or_2, merge_or_3);
+    __m256i a3 = _mm256_unpackhi_epi32(merge_or_2, merge_or_3);
+
+    __m256i tmp_0 = _mm256_unpacklo_epi16(a0, a1);
+    __m256i tmp_1 = _mm256_unpacklo_epi16(a2, a3);
+    __m256i tmp_2 = _mm256_unpackhi_epi16(a0, a1);
+    __m256i tmp_3 = _mm256_unpackhi_epi16(a2, a3);
+
+    a0 = _mm256_or_si256(tmp_0, tmp_2);
+    a1 = _mm256_or_si256(tmp_1, tmp_3);
+    a0 = _mm256_permutevar8x32_epi32(a0, perm);
+    a1 = _mm256_permutevar8x32_epi32(a1, perm);
+    merge_or_1 = _mm256_permute2x128_si256(a0, a1, 0x20);
+    merge_or_2 = _mm256_permute2x128_si256(a0, a1, 0x31);
+    __m256i merge_or = _mm256_or_si256(merge_or_1, merge_or_2);
+
+    merge_or = _mm256_slli_epi16(merge_or, 1);
+    merge_or = _mm256_or_si256(merge_or, one);
+
+    const __m256 values_lo = _mm256_cvtepi32_ps(_mm256_unpacklo_epi16(merge_or, zero));
+    const __m256 values_hi = _mm256_cvtepi32_ps(_mm256_unpackhi_epi16(merge_or, zero));
+    const __m256i exp_lo = _mm256_srli_epi32(_mm256_castps_si256(values_lo), 23);
+    const __m256i exp_hi = _mm256_srli_epi32(_mm256_castps_si256(values_hi), 23);
+    return _mm256_packus_epi32(exp_lo, exp_hi);
+}
+
+void gc_precinct_stage_scalar_sigflags_avx2(uint8_t *gcli_data_ptr, uint8_t *significance_data_max_ptr,
+                                            uint16_t *coeff_data_ptr_16bit, uint32_t width) {
+    const __m256i perm = _mm256_setr_epi32(0, 4, 2, 6, 1, 5, 3, 7);
+    const __m256i one = _mm256_set1_epi16(1);
+    const __m256i zero = _mm256_setzero_si256();
+    const __m256i bias127 = _mm256_set1_epi8(127);
+    const __m128i sig_pack_shuf = _mm_setr_epi8(0, 8, 2, 10, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+
+    uint32_t rem = width;
+    for (; rem >= 128; rem -= 128) {
+        const __m256i exp16_a = gc_64coeffs_to_exp16_avx2(coeff_data_ptr_16bit, perm, one, zero);
+        const __m256i exp16_b = gc_64coeffs_to_exp16_avx2(coeff_data_ptr_16bit + 64, perm, one, zero);
+        const __m256i exp8 = _mm256_permute4x64_epi64(_mm256_packus_epi16(exp16_a, exp16_b), 0xD8);
+        const __m256i gcli32 = _mm256_sub_epi8(exp8, bias127);
+        _mm256_storeu_si256((__m256i *)gcli_data_ptr, gcli32);
+
+        __m256i sm = _mm256_max_epu8(gcli32, _mm256_srli_epi64(gcli32, 32));
+        sm = _mm256_max_epu8(sm, _mm256_srli_epi64(sm, 16));
+        sm = _mm256_max_epu8(sm, _mm256_srli_epi64(sm, 8));
+        const __m128i lo128 = _mm256_castsi256_si128(sm);
+        const __m128i hi128 = _mm256_extracti128_si256(sm, 1);
+        const __m128i blended = _mm_blend_epi16(lo128, _mm_slli_si128(hi128, 2), 0x22);
+        const uint32_t sig4 = (uint32_t)_mm_cvtsi128_si32(_mm_shuffle_epi8(blended, sig_pack_shuf));
+        memcpy(significance_data_max_ptr, &sig4, sizeof(sig4));
+
+        gcli_data_ptr += 32;
+        significance_data_max_ptr += 4;
+        coeff_data_ptr_16bit += 128;
+    }
+
+    if (rem >= 64) {
+        const __m256i exp16 = gc_64coeffs_to_exp16_avx2(coeff_data_ptr_16bit, perm, one, zero);
+        const __m256i exp8 = _mm256_permute4x64_epi64(_mm256_packus_epi16(exp16, exp16), 0x08);
+        const __m128i gcli16 = _mm_sub_epi8(_mm256_castsi256_si128(exp8), _mm256_castsi256_si128(bias127));
+        _mm_storeu_si128((__m128i *)gcli_data_ptr, gcli16);
+
+        __m128i sm = _mm_max_epu8(gcli16, _mm_srli_epi64(gcli16, 32));
+        sm = _mm_max_epu8(sm, _mm_srli_epi64(sm, 16));
+        sm = _mm_max_epu8(sm, _mm_srli_epi64(sm, 8));
+        significance_data_max_ptr[0] = (uint8_t)_mm_cvtsi128_si32(sm);
+        significance_data_max_ptr[1] = (uint8_t)_mm_extract_epi8(sm, 8);
+
+        gcli_data_ptr += 16;
+        significance_data_max_ptr += 2;
+        coeff_data_ptr_16bit += 64;
+        rem -= 64;
+    }
+
+    if (rem) {
+        const uint32_t line_groups_num = rem / GROUP_SIZE;
+        const uint32_t line_groups_leftover = rem % GROUP_SIZE;
+        uint8_t *const tail_gcli = gcli_data_ptr;
+
+        if (line_groups_num) {
+            gc_precinct_stage_scalar_loop_c(line_groups_num, coeff_data_ptr_16bit, gcli_data_ptr);
+        }
+
+        if (line_groups_leftover) {
+            coeff_data_ptr_16bit += line_groups_num * GROUP_SIZE;
+            gcli_data_ptr += line_groups_num;
+            uint16_t merge_or = 0;
+            for (uint32_t i = 0; i < line_groups_leftover; i++) {
+                merge_or |= coeff_data_ptr_16bit[i];
+            }
+            merge_or <<= 1; //Remove sign bit
+            gcli_data_ptr[0] = (uint8_t)svt_log2_32_fast((uint32_t)merge_or); //MSB
+            assert(gcli_data_ptr[0] <= TRUNCATION_MAX);
+        }
+
+        const uint32_t rem_gclis = line_groups_num + (line_groups_leftover ? 1u : 0u);
+        gc_precinct_sigflags_max_c(significance_data_max_ptr, tail_gcli, SIGNIFICANCE_GROUP_SIZE, rem_gclis);
     }
 }
 
