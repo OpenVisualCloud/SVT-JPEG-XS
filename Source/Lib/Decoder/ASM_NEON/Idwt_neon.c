@@ -103,7 +103,8 @@ void idwt_vertical_line_neon(const int32_t *in_lf, const int32_t *in_hf0, const 
     int32_t *out_1 = out[1];
     int32_t *out_2 = out[2];
     assert((in_hf0 == NULL) == (in_hf1 == NULL));
-    if (!in_hf0 && !in_hf1) {
+    /* Callers pass in_hf0 and in_hf1 NULL together; || proves both non-NULL in else for static analysis. */
+    if (!in_hf0 || !in_hf1) {
         for (i = 0; i < simd_len; i += 4) {
             const int32x4_t lf = vld1q_s32(in_lf + i);
             vst1q_s32(out_2 + i, lf);
@@ -204,6 +205,21 @@ static INLINE void idwt_store_pair(int32_t *out, int32x4_t odd, int32x4_t even) 
 void idwt_horizontal_line_lf16_hf16_neon(const int16_t *in_lf, const int16_t *in_hf, int32_t *out, uint32_t len, uint8_t shift) {
     assert((len >= 2) && "[idwt_c()] ERROR: Length is too small!");
     const uint32_t pairs = len / 2;
+    if (!in_hf) {
+        out[0] = LSHIFT32(in_lf[0], shift);
+        for (uint32_t k = 1; k < pairs; k++) {
+            out[2 * k] = LSHIFT32(in_lf[k], shift);
+            out[2 * k - 1] = (out[2 * k - 2] + out[2 * k]) >> 1;
+        }
+        if (len & 1) {
+            out[len - 1] = LSHIFT32(in_lf[pairs], shift);
+            out[len - 2] = (out[len - 3] + out[len - 1]) >> 1;
+        }
+        else {
+            out[len - 1] = out[len - 2];
+        }
+        return;
+    }
     const int32x4_t shift_vec = vdupq_n_s32(shift);
     uint32_t k = 1;
 

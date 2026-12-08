@@ -12,8 +12,10 @@ void image_shift_avx2(uint16_t* out_coeff_16bit, int32_t* in_coeff_32bit, uint32
     uint16_t* out_ptr_line = out_coeff_16bit;
 
     const __m256i offset_avx2 = _mm256_set1_epi32(offset);
-    const __m256i sign_mask_epi32 = _mm256_set1_epi32(/*BITSTREAM_MASK_SIGN*/ (-2147483647 - 1));
-    const __m256i zero = _mm256_setzero_si256();
+    const __m256i sign_bit15_v = _mm256_set1_epi32(BITSTREAM_MASK_SIGN);
+    const int32_t raw_thresh = offset - (1 << shift);
+    const int32_t neg_thresh = (raw_thresh < -1) ? raw_thresh : -1;
+    const __m256i neg_thresh_p1_v = _mm256_set1_epi32(neg_thresh + 1);
 
     const uint32_t simd_batch = width / 16;
     uint32_t remaining = width % 16;
@@ -21,18 +23,13 @@ void image_shift_avx2(uint16_t* out_coeff_16bit, int32_t* in_coeff_32bit, uint32
     if (shift == 8) {
         for (uint32_t i = 0; i < simd_batch; i++) {
             __m256i data1 = _mm256_loadu_si256((__m256i*)(in_ptr_line));
-            __m256i sign1 = _mm256_srli_epi32(_mm256_and_si256(data1, sign_mask_epi32), 16);
+            __m256i sign1 = _mm256_and_si256(_mm256_cmpgt_epi32(neg_thresh_p1_v, data1), sign_bit15_v);
 
             __m256i data2 = _mm256_loadu_si256((__m256i*)(in_ptr_line + 8));
-            __m256i sign2 = _mm256_srli_epi32(_mm256_and_si256(data2, sign_mask_epi32), 16);
+            __m256i sign2 = _mm256_and_si256(_mm256_cmpgt_epi32(neg_thresh_p1_v, data2), sign_bit15_v);
 
-            data1 = _mm256_srli_epi32(_mm256_add_epi32(_mm256_abs_epi32(data1), offset_avx2), 8);
-            sign1 = _mm256_and_si256(sign1, _mm256_cmpgt_epi32(data1, zero));
-            data1 = _mm256_or_si256(data1, sign1);
-
-            data2 = _mm256_srli_epi32(_mm256_add_epi32(_mm256_abs_epi32(data2), offset_avx2), 8);
-            sign2 = _mm256_and_si256(sign2, _mm256_cmpgt_epi32(data2, zero));
-            data2 = _mm256_or_si256(data2, sign2);
+            data1 = _mm256_or_si256(_mm256_srli_epi32(_mm256_add_epi32(_mm256_abs_epi32(data1), offset_avx2), 8), sign1);
+            data2 = _mm256_or_si256(_mm256_srli_epi32(_mm256_add_epi32(_mm256_abs_epi32(data2), offset_avx2), 8), sign2);
 
             data1 = _mm256_packus_epi32(data1, data2);
             data1 = _mm256_permute4x64_epi64(data1, 0xd8);
@@ -44,12 +41,13 @@ void image_shift_avx2(uint16_t* out_coeff_16bit, int32_t* in_coeff_32bit, uint32
         }
     }
     else if (shift == 0 && offset == 0) {
+        const __m256i zero = _mm256_setzero_si256();
         for (uint32_t i = 0; i < simd_batch; i++) {
             __m256i data1 = _mm256_loadu_si256((__m256i*)(in_ptr_line));
-            __m256i sign1 = _mm256_srli_epi32(_mm256_and_si256(data1, sign_mask_epi32), 16);
+            __m256i sign1 = _mm256_and_si256(_mm256_cmpgt_epi32(zero, data1), sign_bit15_v);
 
             __m256i data2 = _mm256_loadu_si256((__m256i*)(in_ptr_line + 8));
-            __m256i sign2 = _mm256_srli_epi32(_mm256_and_si256(data2, sign_mask_epi32), 16);
+            __m256i sign2 = _mm256_and_si256(_mm256_cmpgt_epi32(zero, data2), sign_bit15_v);
 
             data1 = _mm256_or_si256(_mm256_abs_epi32(data1), sign1);
             data2 = _mm256_or_si256(_mm256_abs_epi32(data2), sign2);
@@ -64,20 +62,16 @@ void image_shift_avx2(uint16_t* out_coeff_16bit, int32_t* in_coeff_32bit, uint32
         }
     }
     else {
+        const __m128i shift_v = _mm_cvtsi32_si128(shift);
         for (uint32_t i = 0; i < simd_batch; i++) {
             __m256i data1 = _mm256_loadu_si256((__m256i*)(in_ptr_line));
-            __m256i sign1 = _mm256_srli_epi32(_mm256_and_si256(data1, sign_mask_epi32), 16);
+            __m256i sign1 = _mm256_and_si256(_mm256_cmpgt_epi32(neg_thresh_p1_v, data1), sign_bit15_v);
 
             __m256i data2 = _mm256_loadu_si256((__m256i*)(in_ptr_line + 8));
-            __m256i sign2 = _mm256_srli_epi32(_mm256_and_si256(data2, sign_mask_epi32), 16);
+            __m256i sign2 = _mm256_and_si256(_mm256_cmpgt_epi32(neg_thresh_p1_v, data2), sign_bit15_v);
 
-            data1 = _mm256_srli_epi32(_mm256_add_epi32(_mm256_abs_epi32(data1), offset_avx2), shift);
-            sign1 = _mm256_and_si256(sign1, _mm256_cmpgt_epi32(data1, zero));
-            data1 = _mm256_or_si256(data1, sign1);
-
-            data2 = _mm256_srli_epi32(_mm256_add_epi32(_mm256_abs_epi32(data2), offset_avx2), shift);
-            sign2 = _mm256_and_si256(sign2, _mm256_cmpgt_epi32(data2, zero));
-            data2 = _mm256_or_si256(data2, sign2);
+            data1 = _mm256_or_si256(_mm256_srl_epi32(_mm256_add_epi32(_mm256_abs_epi32(data1), offset_avx2), shift_v), sign1);
+            data2 = _mm256_or_si256(_mm256_srl_epi32(_mm256_add_epi32(_mm256_abs_epi32(data2), offset_avx2), shift_v), sign2);
 
             data1 = _mm256_packus_epi32(data1, data2);
             data1 = _mm256_permute4x64_epi64(data1, 0xd8);
@@ -90,18 +84,12 @@ void image_shift_avx2(uint16_t* out_coeff_16bit, int32_t* in_coeff_32bit, uint32
     }
 
     if (remaining >= 8) {
+        const __m128i shift_v = _mm_cvtsi32_si128(shift);
         __m256i data = _mm256_loadu_si256((__m256i*)(in_ptr_line));
-        __m256i sign = _mm256_and_si256(data, sign_mask_epi32);
-        sign = _mm256_srli_epi32(sign, 16);
-
-        data = _mm256_abs_epi32(data);
-        data = _mm256_add_epi32(data, offset_avx2);
-        data = _mm256_srli_epi32(data, shift);
-        sign = _mm256_and_si256(sign, _mm256_cmpgt_epi32(data, zero));
-        data = _mm256_or_si256(data, sign);
-        data = _mm256_packus_epi32(data, data);
-        _mm_storel_epi64((__m128i*)out_ptr_line, _mm256_castsi256_si128(data));
-        _mm_storel_epi64((__m128i*)(out_ptr_line + 4), _mm256_extracti128_si256(data, 0x1));
+        __m256i sign = _mm256_and_si256(_mm256_cmpgt_epi32(neg_thresh_p1_v, data), sign_bit15_v);
+        data = _mm256_or_si256(_mm256_srl_epi32(_mm256_add_epi32(_mm256_abs_epi32(data), offset_avx2), shift_v), sign);
+        _mm_storeu_si128((__m128i*)out_ptr_line,
+                         _mm_packus_epi32(_mm256_castsi256_si128(data), _mm256_extracti128_si256(data, 1)));
 
         remaining -= 8;
         in_ptr_line += 8;

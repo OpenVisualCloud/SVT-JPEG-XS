@@ -146,8 +146,10 @@ void setup_decoder_rtcd_internal(CPU_FLAGS flags) {
                     linear_output_scaling_16bit_line_msb_c,
                     linear_output_scaling_16bit_line_msb_avx2,
                     linear_output_scaling_16bit_line_msb_avx512);
-    SET_AVX2_AVX512(
-        linear_output_scaling_v210_line, linear_output_scaling_v210_line_c, NULL, linear_output_scaling_v210_line_avx512);
+    SET_AVX2_AVX512(linear_output_scaling_v210_line,
+                    linear_output_scaling_v210_line_c,
+                    linear_output_scaling_v210_line_avx2,
+                    linear_output_scaling_v210_line_avx512);
 
     SET_AVX2_AVX512(inv_sign, inv_sign_c, inv_sign_avx2, inv_sign_avx512);
     SET_AVX2_AVX512(inverse_rct, inverse_rct_c, inverse_rct_avx2, inverse_rct_avx512);
@@ -189,26 +191,29 @@ void setup_decoder_rtcd_internal(CPU_FLAGS flags) {
             unpack_data = unpack_data_avx512_gfni;
             unpack_data_dequant_inv_sign = unpack_data_dequant_inv_sign_avx512_gfni;
         }
-        else if (host_has_gfni()) {
+        else if ((host_flags & CPU_FLAGS_AVX2) && host_has_gfni()) {
             unpack_data_dequant_inv_sign = unpack_data_dequant_inv_sign_avx2_gfni;
         }
-        else {
+        else if (host_flags & CPU_FLAGS_AVX2) {
             unpack_data_dequant_inv_sign = unpack_data_dequant_inv_sign_avx2_bmi2;
         }
     }
 #endif /* ARCH_X86_64 */
     SET_NEON(unpack_data, unpack_data_neon);
     SET_ONLY_C(unpack_sign, unpack_sign_c);
+    unpack_sign_dequant_inv_sign = NULL;
 #ifdef ARCH_X86_64
     /* The sign kernels place the signs of thirty-two coefficients with one PDEP and count them with
      * POPCNT. As for unpack_data_avx2_bmi2, the host itself must have both, whatever tier was
      * requested. The AVX-512 tier is only kept on a host with AVX512BW and BMI2 (see above). */
     if ((flags & CPU_FLAGS_AVX2) && (host_flags & CPU_FLAGS_BMI2) && (host_flags & CPU_FLAGS_POPCNT)) {
         unpack_sign = unpack_sign_avx2_bmi2;
+        unpack_sign_dequant_inv_sign = unpack_sign_dequant_inv_sign_avx2_bmi2;
     }
     if ((flags & CPU_FLAGS_AVX512F) && (host_flags & CPU_FLAGS_AVX512BW) && (host_flags & CPU_FLAGS_BMI2) &&
         (host_flags & CPU_FLAGS_POPCNT)) {
         unpack_sign = unpack_sign_avx512;
+        unpack_sign_dequant_inv_sign = unpack_sign_dequant_inv_sign_avx512;
     }
 #endif /* ARCH_X86_64 */
     SET_AVX2_AVX512(unpack_raw_gclis_bytes, unpack_raw_gclis_bytes_c, unpack_raw_gclis_bytes_avx2, unpack_raw_gclis_bytes_avx512);
@@ -251,6 +256,7 @@ void setup_decoder_rtcd_internal(CPU_FLAGS flags) {
     idwt_horiz_lf32_hf16_vert_output_8bit = NULL;
     idwt_horiz_lf32_hf16_vert_output_16bit = NULL;
     idwt_horiz_lf32_hf16_vert_rct_output_8bit = NULL;
+    idwt_horiz_lf32_hf16_vert_rct_output_16bit = NULL;
 #ifdef ARCH_X86_64
     if (flags & CPU_FLAGS_AVX512F) {
         idwt_vertical_line_rct_output_8bit = idwt_vertical_line_rct_output_8bit_avx512;
@@ -258,6 +264,7 @@ void setup_decoder_rtcd_internal(CPU_FLAGS flags) {
         idwt_horiz_lf32_hf16_vert_output_8bit = idwt_horiz_lf32_hf16_vert_output_8bit_avx512;
         idwt_horiz_lf32_hf16_vert_output_16bit = idwt_horiz_lf32_hf16_vert_output_16bit_avx512;
         idwt_horiz_lf32_hf16_vert_rct_output_8bit = idwt_horiz_lf32_hf16_vert_rct_output_8bit_avx512;
+        idwt_horiz_lf32_hf16_vert_rct_output_16bit = idwt_horiz_lf32_hf16_vert_rct_output_16bit_avx512;
     }
     else if (flags & CPU_FLAGS_AVX2) {
         idwt_vertical_line_rct_output_8bit = idwt_vertical_line_rct_output_8bit_avx2;
@@ -265,6 +272,7 @@ void setup_decoder_rtcd_internal(CPU_FLAGS flags) {
         idwt_horiz_lf32_hf16_vert_output_8bit = idwt_horiz_lf32_hf16_vert_output_8bit_avx2;
         idwt_horiz_lf32_hf16_vert_output_16bit = idwt_horiz_lf32_hf16_vert_output_16bit_avx2;
         idwt_horiz_lf32_hf16_vert_rct_output_8bit = idwt_horiz_lf32_hf16_vert_rct_output_8bit_avx2;
+        idwt_horiz_lf32_hf16_vert_rct_output_16bit = idwt_horiz_lf32_hf16_vert_rct_output_16bit_avx2;
     }
 #endif /* ARCH_X86_64 */
 }

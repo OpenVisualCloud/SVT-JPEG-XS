@@ -40,6 +40,9 @@ uint32_t unpack_gclis_unary_run_avx512_vbmi2(const uint8_t* mem, uint32_t* bit_p
  * tier, as the dispatch checks. */
 SvtJxsErrorType_t unpack_sign_avx512(bitstream_reader_t* bitstream, uint16_t* buf, uint32_t w, uint32_t group_size,
                                      uint8_t leftover_signs_num, int32_t* precinct_bits_left);
+SvtJxsErrorType_t unpack_sign_dequant_inv_sign_avx512(bitstream_reader_t* bitstream, uint16_t* buf, uint32_t w,
+                                                      uint32_t group_size, uint8_t gtli, uint8_t leftover_signs_num,
+                                                      int32_t* precinct_bits_left);
 
 void unpack_raw_gclis_bytes_avx512(const uint8_t* mem, uint8_t* gclis, uint32_t bytes);
 void unpack_gclis_sig_scatter_avx512(uint8_t* gclis, const uint8_t* significances, uint32_t group_num, uint32_t src_bytes,

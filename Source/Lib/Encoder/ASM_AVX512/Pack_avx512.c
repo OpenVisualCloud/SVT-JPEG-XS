@@ -67,15 +67,132 @@ TARGET_GFNI_BMI2 static INLINE uint64_t pack_reduce_or_epi64_256(__m256i v) {
     return (uint64_t)_mm_cvtsi128_si64(r) | (uint64_t)_mm_extract_epi64(r, 1);
 }
 
-TARGET_GFNI_BMI2 static INLINE void pack_groups_gfni(bitstream_writer_t *bitstream, const uint16_t *buf_16bit,
-                                                     const uint8_t *gclis, uint32_t groups, uint8_t gtli, const int emit_signs,
-                                                     const int has_gtli, const int deadzone_quant) {
+TARGET_GFNI_BMI2 static SVT_ALWAYS_INLINE void pack_8groups_gfni_core(
+    fast_bit_writer_t *const w, __m512i coeffs, __m128i raw_g, uint32_t todo_mask, const int emit_signs,
+    const int has_gtli, const int deadzone_quant, __m512i byte_order, __m512i unit, __m512i even_planes, __m512i odd_planes,
+    __m512i low_nibbles, __m512i all_ones, __m512i four, __m512i fifty_six, __m128i gtli_vec, __m128i gtli_shift,
+    __m512i dz_mask) {
+    DECLARE_ALIGNED(64, uint64_t, words[8]);
+    DECLARE_ALIGNED(64, uint64_t, lens[8]);
+
+    const __m128i planes8 = has_gtli ? _mm_subs_epu8(raw_g, gtli_vec) : raw_g;
+    if (deadzone_quant && has_gtli && emit_signs) {
+        /* Deadzone quantization fusion: zero any lane whose quantized magnitude
+         * ((coeff & 0x7FFF) >> gtli) == 0, clearing bit 15 (sign) without an extra pass. */
+        const __mmask32 nz = _mm512_test_epi16_mask(coeffs, dz_mask);
+        coeffs = _mm512_maskz_mov_epi16(nz, coeffs);
+    }
+
+    const __m512i t = _mm512_gf2p8affine_epi64_epi8(unit, _mm512_shuffle_epi8(coeffs, byte_order), 0);
+    const __m512i t_e = _mm512_shuffle_epi8(t, even_planes);
+    const __m512i t_o = _mm512_shuffle_epi8(t, odd_planes);
+    const __m512i even = _mm512_mask_srli_epi32(t_e, (__mmask16)0x5555u, t_e, 4);
+    const __m512i odd = _mm512_mask_slli_epi32(t_o, (__mmask16)0xAAAAu, t_o, 4);
+    const __m512i all = _mm512_ternarylogic_epi64(even, odd, low_nibbles, 0xE4);
+
+    __m512i len = _mm512_slli_epi64(_mm512_cvtepu8_epi64(planes8), 2);
+    const __m512i shifted_all = has_gtli ? _mm512_srl_epi64(all, gtli_shift) : all;
+    const __m512i hi_mask = _mm512_sllv_epi64(all_ones, len);
+    __m512i word;
+    if (emit_signs) {
+        const __mmask8 am = (__mmask8)todo_mask;
+        const __m512i signs = _mm512_sllv_epi64(_mm512_srli_epi64(all, 60), len);
+        /* (shifted_all & ~hi_mask) | signs, zeroing inactive lanes. */
+        word = _mm512_maskz_ternarylogic_epi64(am, shifted_all, hi_mask, signs, 0xBA);
+        len = _mm512_maskz_add_epi64(am, len, four);
+    }
+    else {
+        word = _mm512_andnot_si512(hi_mask, shifted_all);
+    }
+
+    if (has_gtli) {
+        const __m512i s1 = _mm512_add_epi64(len, _mm512_maskz_alignr_epi64(0x77, len, len, 1));
+        const __m512i inc_half = _mm512_add_epi64(s1, _mm512_maskz_alignr_epi64(0x33, s1, s1, 2));
+
+        const uint32_t lo_bits = (uint32_t)_mm_cvtsi128_si32(_mm512_castsi512_si128(inc_half));
+        const uint32_t hi_bits = (uint32_t)_mm_cvtsi128_si32(_mm512_extracti32x4_epi32(inc_half, 2));
+
+        if (lo_bits + hi_bits <= 56) {
+            const __m512i exc_half = _mm512_maskz_alignr_epi64(0x77, inc_half, inc_half, 1);
+            const __m512i exc_all = _mm512_mask_add_epi64(
+                exc_half, 0x0F, exc_half, _mm512_set1_epi64((long long)hi_bits));
+            const __m512i shifted = _mm512_sllv_epi64(word, exc_all);
+            fbw_put(w, (uint64_t)_mm512_reduce_or_epi64(shifted), lo_bits + hi_bits);
+            return;
+        }
+        if (lo_bits <= 56 && hi_bits <= 56) {
+            const __m512i exc_half = _mm512_maskz_alignr_epi64(0x77, inc_half, inc_half, 1);
+            const __m512i shifted = _mm512_sllv_epi64(word, exc_half);
+            if (lo_bits) {
+                fbw_put(w, pack_reduce_or_epi64_256(_mm512_castsi512_si256(shifted)), lo_bits);
+            }
+            if (hi_bits) {
+                fbw_put(w, pack_reduce_or_epi64_256(_mm512_extracti64x4_epi64(shifted, 1)), hi_bits);
+            }
+            return;
+        }
+        if (_mm512_mask_cmpgt_epu64_mask(0x55, s1, fifty_six) == 0) {
+            const __m512i len_swap = _mm512_shuffle_epi32(len, _MM_PERM_BADC);
+            const __m512i word_swap = _mm512_shuffle_epi32(word, _MM_PERM_BADC);
+            const __m512i pair_word = _mm512_or_si512(_mm512_sllv_epi64(word, len_swap), word_swap);
+            _mm512_store_si512((__m512i *)words, pair_word);
+            _mm512_store_si512((__m512i *)lens, s1);
+            fbw_put(w, words[0], (uint32_t)lens[0]);
+            fbw_put(w, words[2], (uint32_t)lens[2]);
+            fbw_put(w, words[4], (uint32_t)lens[4]);
+            fbw_put(w, words[6], (uint32_t)lens[6]);
+            return;
+        }
+    }
+    else {
+        const __m512i len_swap = _mm512_shuffle_epi32(len, _MM_PERM_BADC);
+        const __m512i pair_len = _mm512_add_epi64(len, len_swap);
+        if (_mm512_cmpgt_epu64_mask(pair_len, fifty_six) == 0) {
+            const __m512i word_swap = _mm512_shuffle_epi32(word, _MM_PERM_BADC);
+            const __m512i pair_word = _mm512_or_si512(_mm512_sllv_epi64(word, len_swap), word_swap);
+            _mm512_store_si512((__m512i *)words, pair_word);
+            _mm512_store_si512((__m512i *)lens, pair_len);
+            fbw_put(w, words[0], (uint32_t)lens[0]);
+            fbw_put(w, words[2], (uint32_t)lens[2]);
+            fbw_put(w, words[4], (uint32_t)lens[4]);
+            fbw_put(w, words[6], (uint32_t)lens[6]);
+            return;
+        }
+    }
+
+    _mm512_store_si512((__m512i *)words, word);
+    _mm512_store_si512((__m512i *)lens, len);
+
+    if (todo_mask == 0xFFu && _mm512_cmpgt_epu64_mask(len, fifty_six) == 0) {
+        fbw_put(w, words[0], (uint32_t)lens[0]);
+        fbw_put(w, words[1], (uint32_t)lens[1]);
+        fbw_put(w, words[2], (uint32_t)lens[2]);
+        fbw_put(w, words[3], (uint32_t)lens[3]);
+        fbw_put(w, words[4], (uint32_t)lens[4]);
+        fbw_put(w, words[5], (uint32_t)lens[5]);
+        fbw_put(w, words[6], (uint32_t)lens[6]);
+        fbw_put(w, words[7], (uint32_t)lens[7]);
+        return;
+    }
+
+    uint32_t todo = todo_mask;
+    while (todo) {
+        const uint32_t j0 = svt_first_set_bit(todo);
+        todo &= todo - 1;
+        fbw_put_group(w, words[j0], (uint32_t)lens[j0]);
+    }
+}
+
+TARGET_GFNI_BMI2 static SVT_ALWAYS_INLINE void pack_groups_gfni(bitstream_writer_t *bitstream, const uint16_t *buf_16bit,
+                                                                const uint8_t *gclis, uint32_t groups, uint8_t gtli,
+                                                                const int emit_signs, const int has_gtli,
+                                                                const int deadzone_quant) {
     const __m512i byte_order = _mm512_broadcast_i32x4(_mm_setr_epi8(0, 2, 4, 6, 1, 3, 5, 7, 8, 10, 12, 14, 9, 11, 13, 15));
     const __m512i unit = _mm512_set1_epi64((long long)0x8040201008040201ULL);
     const __m512i even_planes = _mm512_broadcast_i32x4(_mm_setr_epi8(0, 2, 4, 6, 0, 2, 4, 6, 8, 10, 12, 14, 8, 10, 12, 14));
     const __m512i odd_planes = _mm512_broadcast_i32x4(_mm_setr_epi8(1, 3, 5, 7, 1, 3, 5, 7, 9, 11, 13, 15, 9, 11, 13, 15));
     const __m512i low_nibbles = _mm512_set1_epi8(0x0F);
-    const __m512i all_ones = _mm512_set1_epi64(-1LL);
+    const __m512i all_ones = _mm512_set1_epi64(-1);
     const __m512i four = _mm512_set1_epi64(4);
     const __m512i fifty_six = _mm512_set1_epi64(56);
     const __m512i gtli_vec512 = _mm512_set1_epi8((char)gtli);
@@ -84,26 +201,77 @@ TARGET_GFNI_BMI2 static INLINE void pack_groups_gfni(bitstream_writer_t *bitstre
     const uint16_t dz_mask_val = (gtli < 15) ? (uint16_t)(0x7FFFu & ~((1u << gtli) - 1u)) : 0u;
     const __m512i dz_mask = _mm512_set1_epi16((short)dz_mask_val);
 
-    DECLARE_ALIGNED(64, uint64_t, words[8]);
-    DECLARE_ALIGNED(64, uint64_t, lens[8]);
-
     fast_bit_writer_t local;
     fbw_init(&local, bitstream);
     fast_bit_writer_t *const w = &local;
 
-    for (uint32_t block = 0; block < groups; block += 64) {
-        const uint32_t b_cnt = MIN(groups - block, 64u);
-        const __mmask64 b_valid = (b_cnt == 64) ? ~(__mmask64)0 : (((__mmask64)1 << b_cnt) - 1);
-        const __m512i g64 = _mm512_maskz_loadu_epi8(b_valid, gclis + block);
-        uint64_t active64 = (uint64_t)_mm512_mask_cmpgt_epu8_mask(b_valid, g64, gtli_vec512);
-        if (!active64) {
+    uint32_t block = 0;
+    for (; block + 64u <= groups; block += 64u) {
+        const __m512i g64 = _mm512_loadu_si512((const void *)(gclis + block));
+        uint64_t m = (uint64_t)_mm512_cmpgt_epu8_mask(g64, gtli_vec512);
+        if (m == ~0ULL) {
+            for (uint32_t sub = 0; sub < 64u; sub += 8u) {
+                const uint32_t base = block + sub;
+                const __m128i raw_g = _mm_loadl_epi64((const __m128i *)(gclis + base));
+                const __m512i coeffs = _mm512_loadu_si512((const void *)(buf_16bit + (size_t)base * GROUP_SIZE));
+                pack_8groups_gfni_core(w,
+                                       coeffs,
+                                       raw_g,
+                                       0xFFu,
+                                       emit_signs,
+                                       has_gtli,
+                                       deadzone_quant,
+                                       byte_order,
+                                       unit,
+                                       even_planes,
+                                       odd_planes,
+                                       low_nibbles,
+                                       all_ones,
+                                       four,
+                                       fifty_six,
+                                       gtli_vec,
+                                       gtli_shift,
+                                       dz_mask);
+            }
             continue;
         }
-        for (uint32_t sub = 0; sub < b_cnt && active64; sub += 8, active64 >>= 8) {
-            const uint32_t todo_mask = (uint32_t)(active64 & 0xFFu);
-            if (!todo_mask) {
-                continue;
-            }
+        while (m) {
+            const uint32_t sub = (uint32_t)(svt_first_set_bit(m) & ~7u);
+            const uint32_t todo_mask = (uint32_t)((m >> sub) & 0xFFu);
+            m &= ~(0xFFULL << sub);
+            const uint32_t base = block + sub;
+            const __m128i raw_g = _mm_loadl_epi64((const __m128i *)(gclis + base));
+            const __m512i coeffs = _mm512_loadu_si512((const void *)(buf_16bit + (size_t)base * GROUP_SIZE));
+            pack_8groups_gfni_core(w,
+                                   coeffs,
+                                   raw_g,
+                                   todo_mask,
+                                   emit_signs,
+                                   has_gtli,
+                                   deadzone_quant,
+                                   byte_order,
+                                   unit,
+                                   even_planes,
+                                   odd_planes,
+                                   low_nibbles,
+                                   all_ones,
+                                   four,
+                                   fifty_six,
+                                   gtli_vec,
+                                   gtli_shift,
+                                   dz_mask);
+        }
+    }
+
+    if (block < groups) {
+        const uint32_t b_cnt = groups - block;
+        const __mmask64 b_valid = ((__mmask64)1 << b_cnt) - 1;
+        const __m512i g64 = _mm512_maskz_loadu_epi8(b_valid, gclis + block);
+        uint64_t m = (uint64_t)_mm512_mask_cmpgt_epu8_mask(b_valid, g64, gtli_vec512);
+        while (m) {
+            const uint32_t sub = (uint32_t)(svt_first_set_bit(m) & ~7u);
+            const uint32_t todo_mask = (uint32_t)((m >> sub) & 0xFFu);
+            m &= ~(0xFFULL << sub);
             const uint32_t base = block + sub;
             __m128i raw_g;
             __m512i coeffs;
@@ -118,104 +286,24 @@ TARGET_GFNI_BMI2 static INLINE void pack_groups_gfni(bitstream_writer_t *bitstre
                 raw_g = _mm_maskz_loadu_epi8(gmask, gclis + base);
                 coeffs = _mm512_maskz_loadu_epi16(cmask, buf_16bit + (size_t)base * GROUP_SIZE);
             }
-            const __m128i planes8 = has_gtli ? _mm_subs_epu8(raw_g, gtli_vec) : raw_g;
-            if (deadzone_quant && has_gtli && emit_signs) {
-                /* Deadzone quantization fusion: zero any lane whose quantized magnitude
-                 * ((coeff & 0x7FFF) >> gtli) == 0, clearing bit 15 (sign) without an extra pass. */
-                const __mmask32 nz = _mm512_test_epi16_mask(coeffs, dz_mask);
-                coeffs = _mm512_maskz_mov_epi16(nz, coeffs);
-            }
-
-            const __m512i t = _mm512_gf2p8affine_epi64_epi8(unit, _mm512_shuffle_epi8(coeffs, byte_order), 0);
-            const __m512i t_e = _mm512_shuffle_epi8(t, even_planes);
-            const __m512i t_o = _mm512_shuffle_epi8(t, odd_planes);
-            /* Low nibbles of even (planes 0,2,4,6 in bytes 0..3 from high nibbles via >>4; planes
-             * 8,10,12,14 in bytes 4..7 already in low nibbles) and high nibbles of odd (planes
-             * 1,3,5,7 in bytes 0..3 already in high nibbles; planes 9,11,13,15 in bytes 4..7 via
-             * <<4). Cross-byte nibble bleed lands in the discarded half masked out by vpternlogq. */
-            const __m512i even = _mm512_mask_srli_epi32(t_e, (__mmask16)0x5555u, t_e, 4);
-            const __m512i odd = _mm512_mask_slli_epi32(t_o, (__mmask16)0xAAAAu, t_o, 4);
-            const __m512i all = _mm512_ternarylogic_epi64(even, odd, low_nibbles, 0xE4);
-
-            __m512i len = _mm512_slli_epi64(_mm512_cvtepu8_epi64(planes8), 2);
-            __m512i shifted_all = has_gtli ? _mm512_srl_epi64(all, gtli_shift) : all;
-            __m512i word = _mm512_andnot_si512(_mm512_sllv_epi64(all_ones, len), shifted_all);
-            if (emit_signs) {
-                const __mmask8 am = (__mmask8)todo_mask;
-                word = _mm512_maskz_or_epi64(am, word, _mm512_sllv_epi64(_mm512_srli_epi64(all, 60), len));
-                len = _mm512_maskz_add_epi64(am, len, four);
-            }
-
-            if (has_gtli) {
-                /* Lossy bands: compute exclusive suffix bit-lengths within each 4-group half so
-                 * lane j is shifted left by the total bits of lanes > j (bitstream order is
-                 * MSB-first, lane 0 highest). Mask 0x77 zeroes lanes {3, 7} (boundary of each
-                 * 4-group half) and 0x33 zeroes lanes {2, 3, 6, 7}; mask 0x0F adds hi_bits to
-                 * the low 4 lanes when all 8 groups fit in a single <=56-bit fbw_put call. */
-                const __m512i s1 = _mm512_add_epi64(len, _mm512_maskz_alignr_epi64(0x77, len, len, 1));
-                const __m512i inc_half = _mm512_add_epi64(s1, _mm512_maskz_alignr_epi64(0x33, s1, s1, 2));
-                const __m512i exc_half = _mm512_maskz_alignr_epi64(0x77, inc_half, inc_half, 1);
-
-                const uint32_t lo_bits = (uint32_t)_mm_cvtsi128_si32(_mm512_castsi512_si128(inc_half));
-                const uint32_t hi_bits = (uint32_t)_mm_cvtsi128_si32(_mm512_extracti32x4_epi32(inc_half, 2));
-
-                if (lo_bits + hi_bits <= 56) {
-                    const __m512i exc_all = _mm512_mask_add_epi64(
-                        exc_half, 0x0F, exc_half, _mm512_set1_epi64((long long)hi_bits));
-                    const __m512i shifted = _mm512_sllv_epi64(word, exc_all);
-                    fbw_put(w, (uint64_t)_mm512_reduce_or_epi64(shifted), lo_bits + hi_bits);
-                    continue;
-                }
-                if (lo_bits <= 56 && hi_bits <= 56) {
-                    const __m512i shifted = _mm512_sllv_epi64(word, exc_half);
-                    if (lo_bits) {
-                        fbw_put(w, pack_reduce_or_epi64_256(_mm512_castsi512_si256(shifted)), lo_bits);
-                    }
-                    if (hi_bits) {
-                        fbw_put(w, pack_reduce_or_epi64_256(_mm512_extracti64x4_epi64(shifted, 1)), hi_bits);
-                    }
-                    continue;
-                }
-            }
-
-            /* Pairwise 2-group merge in SIMD: when all four adjacent pairs fit in <=56 bits, emit
-             * 4 branchless fbw_put calls (an empty pair has word == 0, len == 0, which is a safe
-             * no-op in fbw_put because caller reserved FBW_SLACK_BYTES). */
-            const __m512i len_swap = _mm512_shuffle_epi32(len, _MM_PERM_BADC);
-            const __m512i pair_len = _mm512_add_epi64(len, len_swap);
-            if (_mm512_cmpgt_epu64_mask(pair_len, fifty_six) == 0) {
-                const __m512i word_swap = _mm512_shuffle_epi32(word, _MM_PERM_BADC);
-                const __m512i pair_word = _mm512_or_si512(_mm512_sllv_epi64(word, len_swap), word_swap);
-                _mm512_store_si512((__m512i *)words, pair_word);
-                _mm512_store_si512((__m512i *)lens, pair_len);
-                fbw_put(w, words[0], (uint32_t)lens[0]);
-                fbw_put(w, words[2], (uint32_t)lens[2]);
-                fbw_put(w, words[4], (uint32_t)lens[4]);
-                fbw_put(w, words[6], (uint32_t)lens[6]);
-                continue;
-            }
-
-            _mm512_store_si512((__m512i *)words, word);
-            _mm512_store_si512((__m512i *)lens, len);
-
-            if (todo_mask == 0xFFu && _mm512_cmpgt_epu64_mask(len, fifty_six) == 0) {
-                fbw_put(w, words[0], (uint32_t)lens[0]);
-                fbw_put(w, words[1], (uint32_t)lens[1]);
-                fbw_put(w, words[2], (uint32_t)lens[2]);
-                fbw_put(w, words[3], (uint32_t)lens[3]);
-                fbw_put(w, words[4], (uint32_t)lens[4]);
-                fbw_put(w, words[5], (uint32_t)lens[5]);
-                fbw_put(w, words[6], (uint32_t)lens[6]);
-                fbw_put(w, words[7], (uint32_t)lens[7]);
-                continue;
-            }
-
-            uint32_t todo = todo_mask;
-            while (todo) {
-                const uint32_t j0 = svt_first_set_bit(todo);
-                todo &= todo - 1;
-                fbw_put_group(w, words[j0], (uint32_t)lens[j0]);
-            }
+            pack_8groups_gfni_core(w,
+                                   coeffs,
+                                   raw_g,
+                                   todo_mask,
+                                   emit_signs,
+                                   has_gtli,
+                                   deadzone_quant,
+                                   byte_order,
+                                   unit,
+                                   even_planes,
+                                   odd_planes,
+                                   low_nibbles,
+                                   all_ones,
+                                   four,
+                                   fifty_six,
+                                   gtli_vec,
+                                   gtli_shift,
+                                   dz_mask);
         }
     }
     fbw_finish(w, bitstream);
@@ -228,6 +316,26 @@ TARGET_GFNI_BMI2 static INLINE void pack_groups_gfni(bitstream_writer_t *bitstre
 #else
 #define PACK_NOINLINE
 #endif
+
+TARGET_GFNI_BMI2 static PACK_NOINLINE void pack_groups_gfni_s1_g1(bitstream_writer_t *bitstream, const uint16_t *buf_16bit,
+                                                                  const uint8_t *gclis, uint32_t groups, uint8_t gtli) {
+    pack_groups_gfni(bitstream, buf_16bit, gclis, groups, gtli, 1, 1, 0);
+}
+
+TARGET_GFNI_BMI2 static PACK_NOINLINE void pack_groups_gfni_s1_g0(bitstream_writer_t *bitstream, const uint16_t *buf_16bit,
+                                                                  const uint8_t *gclis, uint32_t groups) {
+    pack_groups_gfni(bitstream, buf_16bit, gclis, groups, 0, 1, 0, 0);
+}
+
+TARGET_GFNI_BMI2 static PACK_NOINLINE void pack_groups_gfni_s0_g1(bitstream_writer_t *bitstream, const uint16_t *buf_16bit,
+                                                                  const uint8_t *gclis, uint32_t groups, uint8_t gtli) {
+    pack_groups_gfni(bitstream, buf_16bit, gclis, groups, gtli, 0, 1, 0);
+}
+
+TARGET_GFNI_BMI2 static PACK_NOINLINE void pack_groups_gfni_s0_g0(bitstream_writer_t *bitstream, const uint16_t *buf_16bit,
+                                                                  const uint8_t *gclis, uint32_t groups) {
+    pack_groups_gfni(bitstream, buf_16bit, gclis, groups, 0, 0, 0, 0);
+}
 
 TARGET_GFNI_BMI2 static PACK_NOINLINE void pack_data_groups_avx512_gfni_slow(bitstream_writer_t *bitstream, uint16_t *buf_16bit,
                                                                              uint8_t *gclis, uint32_t groups, uint8_t gtli,
@@ -242,18 +350,18 @@ TARGET_GFNI_BMI2 static PACK_NOINLINE void pack_data_groups_avx512_gfni_slow(bit
         const uint32_t chunk = MIN(groups - done, max_safe);
         if (sign_flag == 0) {
             if (gtli) {
-                pack_groups_gfni(bitstream, buf_16bit + (size_t)done * GROUP_SIZE, gclis + done, chunk, gtli, 1, 1, 0);
+                pack_groups_gfni_s1_g1(bitstream, buf_16bit + (size_t)done * GROUP_SIZE, gclis + done, chunk, gtli);
             }
             else {
-                pack_groups_gfni(bitstream, buf_16bit + (size_t)done * GROUP_SIZE, gclis + done, chunk, 0, 1, 0, 0);
+                pack_groups_gfni_s1_g0(bitstream, buf_16bit + (size_t)done * GROUP_SIZE, gclis + done, chunk);
             }
         }
         else {
             if (gtli) {
-                pack_groups_gfni(bitstream, buf_16bit + (size_t)done * GROUP_SIZE, gclis + done, chunk, gtli, 0, 1, 0);
+                pack_groups_gfni_s0_g1(bitstream, buf_16bit + (size_t)done * GROUP_SIZE, gclis + done, chunk, gtli);
             }
             else {
-                pack_groups_gfni(bitstream, buf_16bit + (size_t)done * GROUP_SIZE, gclis + done, chunk, 0, 0, 0, 0);
+                pack_groups_gfni_s0_g0(bitstream, buf_16bit + (size_t)done * GROUP_SIZE, gclis + done, chunk);
             }
         }
         done += chunk;
@@ -324,18 +432,18 @@ TARGET_GFNI_BMI2 void pack_data_groups_avx512_gfni(bitstream_writer_t *bitstream
     }
     if (sign_flag == 0) {
         if (gtli) {
-            pack_groups_gfni(bitstream, buf_16bit, gclis, groups, gtli, 1, 1, 0);
+            pack_groups_gfni_s1_g1(bitstream, buf_16bit, gclis, groups, gtli);
         }
         else {
-            pack_groups_gfni(bitstream, buf_16bit, gclis, groups, 0, 1, 0, 0);
+            pack_groups_gfni_s1_g0(bitstream, buf_16bit, gclis, groups);
         }
     }
     else {
         if (gtli) {
-            pack_groups_gfni(bitstream, buf_16bit, gclis, groups, gtli, 0, 1, 0);
+            pack_groups_gfni_s0_g1(bitstream, buf_16bit, gclis, groups, gtli);
         }
         else {
-            pack_groups_gfni(bitstream, buf_16bit, gclis, groups, 0, 0, 0, 0);
+            pack_groups_gfni_s0_g0(bitstream, buf_16bit, gclis, groups);
         }
     }
 }
@@ -781,10 +889,35 @@ void pack_bitplane_count_significance_avx512(bitstream_writer_t *bitstream, uint
         const __mmask64 valid = (n == 64) ? ~(__mmask64)0 : (((__mmask64)1 << n) - 1);
         const __m512i sig = _mm512_maskz_loadu_epi8(valid, significance_data_max_ptr + base);
         uint64_t active = (uint64_t)_mm512_mask_cmpgt_epu8_mask(valid, sig, gtli512);
-        while (active) {
-            const uint32_t j = svt_first_set_bit(active);
-            active &= active - 1;
-            vlc_put_unary_group8_avx512(&fw, bitplane + (size_t)(base + j) * SIGNIFICANCE_GROUP_SIZE, gtli128, one8, one64, gtli);
+        if (gtli > 0) {
+            if (active == ~0ULL) {
+                for (uint32_t j = 0; j < 64u; j += 2u) {
+                    vlc_put_unary_group16_avx512(
+                        &fw, bitplane + (size_t)(base + j) * SIGNIFICANCE_GROUP_SIZE, gtli128, one8, one64, gtli);
+                }
+                continue;
+            }
+            while (active) {
+                const uint32_t j = svt_first_set_bit(active);
+                if (j < 63u && (active & ((uint64_t)2 << j))) {
+                    active ^= ((uint64_t)3 << j);
+                    vlc_put_unary_group16_avx512(
+                        &fw, bitplane + (size_t)(base + j) * SIGNIFICANCE_GROUP_SIZE, gtli128, one8, one64, gtli);
+                }
+                else {
+                    active &= active - 1;
+                    vlc_put_unary_group8_avx512(
+                        &fw, bitplane + (size_t)(base + j) * SIGNIFICANCE_GROUP_SIZE, gtli128, one8, one64, gtli);
+                }
+            }
+        }
+        else {
+            while (active) {
+                const uint32_t j = svt_first_set_bit(active);
+                active &= active - 1;
+                vlc_put_unary_group8_avx512(
+                    &fw, bitplane + (size_t)(base + j) * SIGNIFICANCE_GROUP_SIZE, gtli128, one8, one64, gtli);
+            }
         }
     }
     if (leftover && significance_data_max_ptr[groups] > gtli) {

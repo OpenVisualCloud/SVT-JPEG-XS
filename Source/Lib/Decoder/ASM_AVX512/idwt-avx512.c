@@ -510,6 +510,96 @@ void idwt_horizontal_line_lf16_hf16_avx512(const int16_t* lf_ptr, const int16_t*
                                            uint8_t shift) {
     assert((len >= 2) && "[idwt_c()] ERROR: Length is too small!");
 
+    if (!hf_ptr) {
+        int32_t prev_even = LSHIFT32(lf_ptr[0], shift);
+        __m512i prev_vec = _mm512_set1_epi32(prev_even);
+        const __m512i interleave_lo = _mm512_setr_epi32(0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23);
+        const __m512i interleave_hi = _mm512_setr_epi32(8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31);
+        const int32_t simd_batch_512 = (int32_t)((len - 2u) / 32u);
+        if (shift == 8) {
+            for (int32_t i = 0; i < simd_batch_512; i++) {
+                const __m512i even = _mm512_slli_epi32(_mm512_cvtepi16_epi32(_mm256_loadu_si256((const __m256i*)(lf_ptr + 1))), 8);
+                const __m512i even_m1 = _mm512_alignr_epi32(even, prev_vec, 15);
+                const __m512i odd = _mm512_srai_epi32(_mm512_add_epi32(even_m1, even), 1);
+                _mm512_storeu_si512(out_ptr, _mm512_permutex2var_epi32(even_m1, interleave_lo, odd));
+                _mm512_storeu_si512(out_ptr + 16, _mm512_permutex2var_epi32(even_m1, interleave_hi, odd));
+                prev_vec = even;
+                out_ptr += 32;
+                lf_ptr += 16;
+            }
+        }
+        else if (shift == 0) {
+            for (int32_t i = 0; i < simd_batch_512; i++) {
+                const __m512i even = _mm512_cvtepi16_epi32(_mm256_loadu_si256((const __m256i*)(lf_ptr + 1)));
+                const __m512i even_m1 = _mm512_alignr_epi32(even, prev_vec, 15);
+                const __m512i odd = _mm512_srai_epi32(_mm512_add_epi32(even_m1, even), 1);
+                _mm512_storeu_si512(out_ptr, _mm512_permutex2var_epi32(even_m1, interleave_lo, odd));
+                _mm512_storeu_si512(out_ptr + 16, _mm512_permutex2var_epi32(even_m1, interleave_hi, odd));
+                prev_vec = even;
+                out_ptr += 32;
+                lf_ptr += 16;
+            }
+        }
+        else {
+            for (int32_t i = 0; i < simd_batch_512; i++) {
+                const __m512i even =
+                    _mm512_slli_epi32(_mm512_cvtepi16_epi32(_mm256_loadu_si256((const __m256i*)(lf_ptr + 1))), shift);
+                const __m512i even_m1 = _mm512_alignr_epi32(even, prev_vec, 15);
+                const __m512i odd = _mm512_srai_epi32(_mm512_add_epi32(even_m1, even), 1);
+                _mm512_storeu_si512(out_ptr, _mm512_permutex2var_epi32(even_m1, interleave_lo, odd));
+                _mm512_storeu_si512(out_ptr + 16, _mm512_permutex2var_epi32(even_m1, interleave_hi, odd));
+                prev_vec = even;
+                out_ptr += 32;
+                lf_ptr += 16;
+            }
+        }
+        const uint32_t leftover = len - (uint32_t)simd_batch_512 * 32u;
+        if ((len & 1u) == 0 && leftover >= 4u) {
+            const uint32_t half = leftover >> 1;
+            const __mmask16 lf_mask = (__mmask16)((1u << (half - 1u)) - 1u);
+            const __mmask16 last_lane = (__mmask16)(1u << (half - 1u));
+            const __m512i lf_raw = _mm512_cvtepi16_epi32(_mm256_maskz_loadu_epi16(lf_mask, lf_ptr + 1));
+            const __m512i even = (shift == 8) ? _mm512_slli_epi32(lf_raw, 8)
+                                              : (shift == 0 ? lf_raw : _mm512_slli_epi32(lf_raw, shift));
+            const __m512i even_m1 = _mm512_alignr_epi32(even, prev_vec, 15);
+            const __m512i even_bnd = _mm512_mask_mov_epi32(even, last_lane, even_m1);
+            const __m512i odd = _mm512_srai_epi32(_mm512_add_epi32(even_m1, even_bnd), 1);
+            const __m512i lo = _mm512_permutex2var_epi32(even_m1, interleave_lo, odd);
+            if (leftover == 32u) {
+                _mm512_storeu_si512(out_ptr, lo);
+                _mm512_storeu_si512(out_ptr + 16, _mm512_permutex2var_epi32(even_m1, interleave_hi, odd));
+            }
+            else if (leftover >= 16u) {
+                _mm512_storeu_si512(out_ptr, lo);
+                if (leftover > 16u) {
+                    const __mmask16 hi_m = (__mmask16)((1u << (leftover - 16u)) - 1u);
+                    _mm512_mask_storeu_epi32(out_ptr + 16, hi_m, _mm512_permutex2var_epi32(even_m1, interleave_hi, odd));
+                }
+            }
+            else {
+                const __mmask16 lo_m = (__mmask16)((1u << leftover) - 1u);
+                _mm512_mask_storeu_epi32(out_ptr, lo_m, lo);
+            }
+            return;
+        }
+        prev_even = _mm_extract_epi32(_mm512_extracti32x4_epi32(prev_vec, 3), 3);
+        out_ptr[0] = prev_even;
+        for (uint32_t i = 1; i + 2 < leftover; i += 2) {
+            out_ptr[2] = LSHIFT32(lf_ptr[1], shift);
+            out_ptr[1] = (out_ptr[0] + out_ptr[2]) >> 1;
+            lf_ptr++;
+            out_ptr += 2;
+        }
+        if (len & 1u) {
+            out_ptr[2] = LSHIFT32(lf_ptr[1], shift);
+            out_ptr[1] = (out_ptr[0] + out_ptr[2]) >> 1;
+        }
+        else {
+            out_ptr[1] = out_ptr[0];
+        }
+        return;
+    }
+
     /* UBSan fix: use LSHIFT32 to avoid UB when left-shifting negative wavelet coefficients. */
     int32_t prev_even = LSHIFT32(lf_ptr[0], shift) - (((LSHIFT32(hf_ptr[0], shift)) + 1) >> 1);
     __m512i prev_vec = _mm512_set1_epi32(prev_even);
@@ -727,7 +817,8 @@ void idwt_vertical_line_avx512(const int32_t* in_lf, const int32_t* in_hf0, cons
     int32_t* out_1 = out[1];
     int32_t* out_2 = out[2];
     assert((in_hf0 == NULL) == (in_hf1 == NULL));
-    if (!in_hf0 && !in_hf1) {
+    /* Callers pass in_hf0 and in_hf1 NULL together; || proves both non-NULL in else for static analysis. */
+    if (!in_hf0 || !in_hf1) {
         for (; i < simd_batch; i++) {
             __m512i lf = _mm512_loadu_si512(in_lf);
             __m512i out0 = _mm512_loadu_si512(out_0);
@@ -929,7 +1020,8 @@ void idwt_vertical_line_output_8bit_avx512(const int32_t* in_lf, const int32_t* 
     const __m512i max_v = _mm512_set1_epi32(m);
 
     assert((in_hf0 == NULL) == (in_hf1 == NULL));
-    const int zero_vhf = (!in_hf0 && !in_hf1);
+    /* Callers pass in_hf0 and in_hf1 NULL together; || proves both non-NULL in else for static analysis. */
+    const int zero_vhf = (!in_hf0 || !in_hf1);
     uint32_t x;
     if (zero_vhf) {
         x = (dzeta == 12)
@@ -1071,7 +1163,8 @@ void idwt_vertical_line_output_16bit_avx512(const int32_t* in_lf, const int32_t*
     const __m512i max_v = _mm512_set1_epi32(m);
 
     assert((in_hf0 == NULL) == (in_hf1 == NULL));
-    const int zero_vhf = (!in_hf0 && !in_hf1);
+    /* Callers pass in_hf0 and in_hf1 NULL together; || proves both non-NULL in else for static analysis. */
+    const int zero_vhf = (!in_hf0 || !in_hf1);
     uint32_t x;
     if (zero_vhf) {
         if (msb_shift == 0 && dzeta == 10) {
@@ -1781,52 +1874,31 @@ static IDWT_NOINLINE void idwt_hv_out_8bit_cold_avx512(const int32_t* lf_ptr, co
                                                        __m512i prev_vec, __m512i round_v, __m512i max_v) {
     const int zero_hhf = (hf_ptr == NULL);
     assert((in_hf0 == NULL) == (in_hf1 == NULL));
-    const int zero_vhf = (!in_hf0 && !in_hf1);
+    /* Callers pass in_hf0 and in_hf1 NULL together; || proves both non-NULL in else for static analysis. */
+    const int zero_vhf = (!in_hf0 || !in_hf1);
     if ((len & 31u) == 0 && len >= 32 && shift == 0 && dzeta == 0) {
         const int32_t vec_iters = (int32_t)(len >> 5);
-        idwt_hv_out_8bit_loop_avx512(&lf_ptr,
-                                     &hf_ptr,
-                                     in_hf0,
-                                     in_hf1,
-                                     in_out0,
-                                     out2,
-                                     img_odd,
-                                     img_even,
-                                     &prev_vec,
-                                     vec_iters,
-                                     0,
-                                     0,
-                                     round_v,
-                                     max_v,
-                                     0,
-                                     0,
-                                     1,
-                                     zero_hhf,
-                                     zero_vhf);
+        if (zero_vhf) {
+            idwt_hv_out_8bit_loop_avx512(&lf_ptr, &hf_ptr, NULL, NULL, in_out0, out2, img_odd, img_even, &prev_vec,
+                                         vec_iters, 0, 0, round_v, max_v, 0, 0, 1, zero_hhf, 1);
+        }
+        else {
+            idwt_hv_out_8bit_loop_avx512(&lf_ptr, &hf_ptr, in_hf0, in_hf1, in_out0, out2, img_odd, img_even, &prev_vec,
+                                         vec_iters, 0, 0, round_v, max_v, 0, 0, 1, zero_hhf, 0);
+        }
         return;
     }
 
     const int32_t simd_batch_512 = (int32_t)((len - 2) / 32);
     if (simd_batch_512 > 0) {
-        idwt_hv_out_8bit_loop_avx512(&lf_ptr,
-                                     &hf_ptr,
-                                     in_hf0,
-                                     in_hf1,
-                                     in_out0,
-                                     out2,
-                                     img_odd,
-                                     img_even,
-                                     &prev_vec,
-                                     simd_batch_512,
-                                     shift,
-                                     dzeta,
-                                     round_v,
-                                     max_v,
-                                     -1,
-                                     -1,
-                                     0,
-                                     zero_hhf,
-                                     zero_vhf);
+        if (zero_vhf) {
+            idwt_hv_out_8bit_loop_avx512(&lf_ptr, &hf_ptr, NULL, NULL, in_out0, out2, img_odd, img_even, &prev_vec,
+                                         simd_batch_512, shift, dzeta, round_v, max_v, -1, -1, 0, zero_hhf, 1);
+        }
+        else {
+            idwt_hv_out_8bit_loop_avx512(&lf_ptr, &hf_ptr, in_hf0, in_hf1, in_out0, out2, img_odd, img_even, &prev_vec,
+                                         simd_batch_512, shift, dzeta, round_v, max_v, -1, -1, 0, zero_hhf, 0);
+        }
         prev_even = _mm_extract_epi32(_mm512_extracti32x4_epi32(prev_vec, 3), 3);
     }
 
@@ -1875,7 +1947,8 @@ void idwt_horiz_lf32_hf16_vert_output_8bit_avx512(const int32_t* lf_ptr, const i
     if ((len & 31u) == 0 && len >= 32 && shift == 8 && dzeta == 12) {
         const int32_t vec_iters = (int32_t)(len >> 5);
         assert((in_hf0 == NULL) == (in_hf1 == NULL));
-        if (!in_hf0 && !in_hf1) {
+        /* Callers pass in_hf0 and in_hf1 NULL together; || proves both non-NULL in else for static analysis. */
+        if (!in_hf0 || !in_hf1) {
             if (!hf_ptr) {
                 idwt_hv_out_8bit_loop_avx512(&lf_ptr, &hf_ptr, NULL, NULL, in_out0, out2, img_odd, img_even, &prev_vec,
                                              vec_iters, 8, 12, round_v, max_v, 8, 12, 1, 1, 1);
@@ -2224,27 +2297,16 @@ static IDWT_NOINLINE void idwt_hv_out_16bit_lossless_avx512(const int32_t* lf_pt
                                                             const int32_t* in_hf1, const int32_t* in_out0, int32_t* out2,
                                                             uint16_t* img_odd, uint16_t* img_even, __m512i prev_vec,
                                                             int32_t vec_iters, __m512i round_v, __m512i max_v) {
-    idwt_hv_out_16bit_loop_avx512(&lf_ptr,
-                                  &hf_ptr,
-                                  in_hf0,
-                                  in_hf1,
-                                  in_out0,
-                                  out2,
-                                  img_odd,
-                                  img_even,
-                                  &prev_vec,
-                                  vec_iters,
-                                  0,
-                                  0,
-                                  round_v,
-                                  max_v,
-                                  0,
-                                  0,
-                                  0,
-                                  0,
-                                  1,
-                                  hf_ptr == NULL,
-                                  !in_hf0 && !in_hf1);
+    assert((in_hf0 == NULL) == (in_hf1 == NULL));
+    /* Callers pass in_hf0 and in_hf1 NULL together; || proves both non-NULL in else for static analysis. */
+    if (!in_hf0 || !in_hf1) {
+        idwt_hv_out_16bit_loop_avx512(&lf_ptr, &hf_ptr, NULL, NULL, in_out0, out2, img_odd, img_even, &prev_vec,
+                                      vec_iters, 0, 0, round_v, max_v, 0, 0, 0, 0, 1, hf_ptr == NULL, 1);
+    }
+    else {
+        idwt_hv_out_16bit_loop_avx512(&lf_ptr, &hf_ptr, in_hf0, in_hf1, in_out0, out2, img_odd, img_even, &prev_vec,
+                                      vec_iters, 0, 0, round_v, max_v, 0, 0, 0, 0, 1, hf_ptr == NULL, 0);
+    }
 }
 
 static IDWT_NOINLINE void idwt_hv_out_16bit_cold_avx512(const int32_t* lf_ptr, const int16_t* hf_ptr, const int32_t* in_hf0,
@@ -2254,30 +2316,20 @@ static IDWT_NOINLINE void idwt_hv_out_16bit_cold_avx512(const int32_t* lf_ptr, c
                                                         int32_t prev_even, __m512i prev_vec, __m512i round_v, __m512i max_v) {
     const int zero_hhf = (hf_ptr == NULL);
     assert((in_hf0 == NULL) == (in_hf1 == NULL));
-    const int zero_vhf = (!in_hf0 && !in_hf1);
+    /* Callers pass in_hf0 and in_hf1 NULL together; || proves both non-NULL in else for static analysis. */
+    const int zero_vhf = (!in_hf0 || !in_hf1);
     const int32_t simd_batch_512 = (int32_t)((len - 2) / 32);
     if (simd_batch_512 > 0) {
-        idwt_hv_out_16bit_loop_avx512(&lf_ptr,
-                                      &hf_ptr,
-                                      in_hf0,
-                                      in_hf1,
-                                      in_out0,
-                                      out2,
-                                      img_odd,
-                                      img_even,
-                                      &prev_vec,
-                                      simd_batch_512,
-                                      shift,
-                                      dzeta,
-                                      round_v,
-                                      max_v,
-                                      msb_shift,
-                                      -1,
-                                      -1,
-                                      msb_shift != 0,
-                                      0,
-                                      zero_hhf,
-                                      zero_vhf);
+        if (zero_vhf) {
+            idwt_hv_out_16bit_loop_avx512(&lf_ptr, &hf_ptr, NULL, NULL, in_out0, out2, img_odd, img_even, &prev_vec,
+                                          simd_batch_512, shift, dzeta, round_v, max_v, msb_shift, -1, -1, msb_shift != 0,
+                                          0, zero_hhf, 1);
+        }
+        else {
+            idwt_hv_out_16bit_loop_avx512(&lf_ptr, &hf_ptr, in_hf0, in_hf1, in_out0, out2, img_odd, img_even, &prev_vec,
+                                          simd_batch_512, shift, dzeta, round_v, max_v, msb_shift, -1, -1, msb_shift != 0,
+                                          0, zero_hhf, 0);
+        }
         prev_even = _mm_extract_epi32(_mm512_extracti32x4_epi32(prev_vec, 3), 3);
     }
 
@@ -2334,7 +2386,8 @@ void idwt_horiz_lf32_hf16_vert_output_16bit_avx512(const int32_t* lf_ptr, const 
         const int32_t vec_iters = (int32_t)(len >> 5);
         if (shift == 8 && dzeta == 10) {
             assert((in_hf0 == NULL) == (in_hf1 == NULL));
-            if (!in_hf0 && !in_hf1) {
+            /* Callers pass in_hf0 and in_hf1 NULL together; || proves both non-NULL in else for static analysis. */
+            if (!in_hf0 || !in_hf1) {
                 if (!hf_ptr) {
                     idwt_hv_out_16bit_loop_avx512(&lf_ptr, &hf_ptr, NULL, NULL, in_out0, out2, img_odd, img_even, &prev_vec,
                                                   vec_iters, 8, 10, round_v, max_v, 0, 8, 10, 0, 1, 1, 1);
@@ -2404,14 +2457,20 @@ static INLINE void idwt_vert_rct_out_scalar_8bit_avx512(const int32_t lf_val[3],
                                                         const int32_t* in_hf1[3], const int32_t* in_out0[3], int32_t* out2[3],
                                                         uint8_t* img_odd[3], uint8_t* img_even[3], int32_t round, int32_t dzeta,
                                                         int32_t m) {
-    const int32_t e0 = lf_val[0] - ((in_hf0[0][x] + in_hf1[0][x] + 2) >> 2);
-    const int32_t d0 = in_hf0[0][x] + ((in_out0[0][x] + e0) >> 1);
+    const int32_t h0_0 = in_hf0[0] ? in_hf0[0][x] : 0;
+    const int32_t h1_0 = in_hf1[0] ? in_hf1[0][x] : 0;
+    const int32_t e0 = lf_val[0] - ((h0_0 + h1_0 + 2) >> 2);
+    const int32_t d0 = h0_0 + ((in_out0[0][x] + e0) >> 1);
     out2[0][x] = e0;
-    const int32_t e1 = lf_val[1] - ((in_hf0[1][x] + in_hf1[1][x] + 2) >> 2);
-    const int32_t d1 = in_hf0[1][x] + ((in_out0[1][x] + e1) >> 1);
+    const int32_t h0_1 = in_hf0[1] ? in_hf0[1][x] : 0;
+    const int32_t h1_1 = in_hf1[1] ? in_hf1[1][x] : 0;
+    const int32_t e1 = lf_val[1] - ((h0_1 + h1_1 + 2) >> 2);
+    const int32_t d1 = h0_1 + ((in_out0[1][x] + e1) >> 1);
     out2[1][x] = e1;
-    const int32_t e2 = lf_val[2] - ((in_hf0[2][x] + in_hf1[2][x] + 2) >> 2);
-    const int32_t d2 = in_hf0[2][x] + ((in_out0[2][x] + e2) >> 1);
+    const int32_t h0_2 = in_hf0[2] ? in_hf0[2][x] : 0;
+    const int32_t h1_2 = in_hf1[2] ? in_hf1[2][x] : 0;
+    const int32_t e2 = lf_val[2] - ((h0_2 + h1_2 + 2) >> 2);
+    const int32_t d2 = h0_2 + ((in_out0[2][x] + e2) >> 1);
     out2[2][x] = e2;
 
     const int32_t og = d0 - ((d1 + d2) >> 2);
@@ -2435,49 +2494,121 @@ static INLINE void idwt_vert_rct_out_scalar_8bit_avx512(const int32_t lf_val[3],
     img_even[2][x] = (uint8_t)(ve2 < 0 ? 0 : (ve2 > m ? m : ve2));
 }
 
-#define IDWT_HV_RCT_COMP_AVX512(lf_v, hf1_raw, hf2_raw, prev_v, h0p, h1p, p0p, o2p, ea, da, eb, db, is_exact_end)                \
+static INLINE void idwt_vert_rct_out_scalar_16bit_avx512(const int32_t lf_val[3], uint32_t x, const int32_t* in_hf0[3],
+                                                         const int32_t* in_hf1[3], const int32_t* in_out0[3], int32_t* out2[3],
+                                                         uint16_t* img_odd[3], uint16_t* img_even[3], int32_t round,
+                                                         int32_t dzeta, int32_t m, int32_t msb_shift) {
+    const int32_t h0_0 = in_hf0[0] ? in_hf0[0][x] : 0;
+    const int32_t h1_0 = in_hf1[0] ? in_hf1[0][x] : 0;
+    const int32_t e0 = lf_val[0] - ((h0_0 + h1_0 + 2) >> 2);
+    const int32_t d0 = h0_0 + ((in_out0[0][x] + e0) >> 1);
+    out2[0][x] = e0;
+    const int32_t h0_1 = in_hf0[1] ? in_hf0[1][x] : 0;
+    const int32_t h1_1 = in_hf1[1] ? in_hf1[1][x] : 0;
+    const int32_t e1 = lf_val[1] - ((h0_1 + h1_1 + 2) >> 2);
+    const int32_t d1 = h0_1 + ((in_out0[1][x] + e1) >> 1);
+    out2[1][x] = e1;
+    const int32_t h0_2 = in_hf0[2] ? in_hf0[2][x] : 0;
+    const int32_t h1_2 = in_hf1[2] ? in_hf1[2][x] : 0;
+    const int32_t e2 = lf_val[2] - ((h0_2 + h1_2 + 2) >> 2);
+    const int32_t d2 = h0_2 + ((in_out0[2][x] + e2) >> 1);
+    out2[2][x] = e2;
+
+    const int32_t og = d0 - ((d1 + d2) >> 2);
+    const int32_t or_ = og + d2;
+    const int32_t ob = og + d1;
+    int32_t vo0 = (or_ + round) >> dzeta;
+    int32_t vo1 = (og + round) >> dzeta;
+    int32_t vo2 = (ob + round) >> dzeta;
+    img_odd[0][x] = (uint16_t)((uint32_t)(vo0 < 0 ? 0 : (vo0 > m ? m : vo0)) << msb_shift);
+    img_odd[1][x] = (uint16_t)((uint32_t)(vo1 < 0 ? 0 : (vo1 > m ? m : vo1)) << msb_shift);
+    img_odd[2][x] = (uint16_t)((uint32_t)(vo2 < 0 ? 0 : (vo2 > m ? m : vo2)) << msb_shift);
+
+    const int32_t eg = e0 - ((e1 + e2) >> 2);
+    const int32_t er = eg + e2;
+    const int32_t eb = eg + e1;
+    int32_t ve0 = (er + round) >> dzeta;
+    int32_t ve1 = (eg + round) >> dzeta;
+    int32_t ve2 = (eb + round) >> dzeta;
+    img_even[0][x] = (uint16_t)((uint32_t)(ve0 < 0 ? 0 : (ve0 > m ? m : ve0)) << msb_shift);
+    img_even[1][x] = (uint16_t)((uint32_t)(ve1 < 0 ? 0 : (ve1 > m ? m : ve1)) << msb_shift);
+    img_even[2][x] = (uint16_t)((uint32_t)(ve2 < 0 ? 0 : (ve2 > m ? m : ve2)) << msb_shift);
+}
+
+#define IDWT_HV_RCT_COMP_AVX512(lf_v, hf_ptr_, hf1_raw_, prev_v, h0p, h1p, p0p, o2p, ea, da, eb, db, is_last, is_exact_end)      \
     do {                                                                                                                         \
-        __m512i hf1_s_, he_;                                                                                                     \
-        if (shift_mode == 8) {                                                                                                   \
-            hf1_s_ = _mm512_slli_epi32((hf1_raw), 8);                                                                            \
-            he_ = _mm512_sub_epi32((lf_v), _mm512_slli_epi32(_mm512_add_epi32((hf1_raw), (hf2_raw)), 6));                        \
-        }                                                                                                                        \
-        else if (shift_mode == 0 || shift == 0) {                                                                                \
-            hf1_s_ = (hf1_raw);                                                                                                  \
-            he_ = _mm512_sub_epi32((lf_v), _mm512_srai_epi32(_mm512_add_epi32(_mm512_add_epi32((hf1_raw), (hf2_raw)), two), 2)); \
-        }                                                                                                                        \
-        else if (shift >= 2) {                                                                                                   \
-            hf1_s_ = _mm512_slli_epi32((hf1_raw), shift);                                                                        \
-            he_ = _mm512_sub_epi32((lf_v), _mm512_slli_epi32(_mm512_add_epi32((hf1_raw), (hf2_raw)), shift_m2));                 \
+        __m512i he_, em1_, ho_;                                                                                                  \
+        if (all_dense || (hf_ptr_) != NULL) {                                                                                    \
+            const __m512i hfn_ = (is_last)                                                                                       \
+                ? ((is_exact_end) ? zero_v : _mm512_set1_epi32((int32_t)(hf_ptr_)[16]))                                          \
+                : _mm512_cvtepi16_epi32(_mm256_loadu_si256((const __m256i*)((hf_ptr_) + 16)));                                   \
+            const __m512i hf2_raw_ = _mm512_alignr_epi32(hfn_, (hf1_raw_), 1);                                                   \
+            __m512i hf1_s_;                                                                                                      \
+            if (shift_mode == 8) {                                                                                               \
+                hf1_s_ = _mm512_slli_epi32((hf1_raw_), 8);                                                                       \
+                he_ = _mm512_sub_epi32((lf_v), _mm512_slli_epi32(_mm512_add_epi32((hf1_raw_), hf2_raw_), 6));                    \
+            }                                                                                                                    \
+            else if (shift_mode == 0 || shift == 0) {                                                                            \
+                hf1_s_ = (hf1_raw_);                                                                                             \
+                he_ = _mm512_sub_epi32((lf_v),                                                                                   \
+                                       _mm512_srai_epi32(_mm512_add_epi32(_mm512_add_epi32((hf1_raw_), hf2_raw_), two), 2));     \
+            }                                                                                                                    \
+            else if (shift >= 2) {                                                                                               \
+                hf1_s_ = _mm512_slli_epi32((hf1_raw_), shift);                                                                   \
+                he_ = _mm512_sub_epi32((lf_v), _mm512_slli_epi32(_mm512_add_epi32((hf1_raw_), hf2_raw_), shift_m2));             \
+            }                                                                                                                    \
+            else {                                                                                                               \
+                hf1_s_ = _mm512_slli_epi32((hf1_raw_), 1);                                                                       \
+                const __m512i hf2_s_ = _mm512_slli_epi32(hf2_raw_, 1);                                                           \
+                he_ = _mm512_sub_epi32((lf_v), _mm512_srai_epi32(_mm512_add_epi32(_mm512_add_epi32(hf1_s_, hf2_s_), two), 2));   \
+            }                                                                                                                    \
+            if (is_exact_end) {                                                                                                  \
+                he_ = _mm512_permutexvar_epi32(dup14_idx, he_);                                                                  \
+            }                                                                                                                    \
+            em1_ = _mm512_alignr_epi32(he_, (prev_v), 15);                                                                       \
+            ho_ = _mm512_add_epi32(_mm512_srai_epi32(_mm512_add_epi32(em1_, he_), 1), hf1_s_);                                   \
+            if (!(is_last)) {                                                                                                    \
+                (hf1_raw_) = hfn_;                                                                                               \
+            }                                                                                                                    \
+            (hf_ptr_) += 16;                                                                                                     \
         }                                                                                                                        \
         else {                                                                                                                   \
-            hf1_s_ = _mm512_slli_epi32((hf1_raw), 1);                                                                            \
-            const __m512i hf2_s_ = _mm512_slli_epi32((hf2_raw), 1);                                                              \
-            he_ = _mm512_sub_epi32((lf_v), _mm512_srai_epi32(_mm512_add_epi32(_mm512_add_epi32(hf1_s_, hf2_s_), two), 2));       \
+            he_ = (lf_v);                                                                                                        \
+            if (is_exact_end) {                                                                                                  \
+                he_ = _mm512_permutexvar_epi32(dup14_idx, he_);                                                                  \
+            }                                                                                                                    \
+            em1_ = _mm512_alignr_epi32(he_, (prev_v), 15);                                                                       \
+            ho_ = _mm512_srai_epi32(_mm512_add_epi32(em1_, he_), 1);                                                             \
         }                                                                                                                        \
-        if (is_exact_end) {                                                                                                      \
-            he_ = _mm512_permutexvar_epi32(dup14_idx, he_);                                                                      \
-        }                                                                                                                        \
-        const __m512i em1_ = _mm512_alignr_epi32(he_, (prev_v), 15);                                                             \
-        const __m512i ho_ = _mm512_add_epi32(_mm512_srai_epi32(_mm512_add_epi32(em1_, he_), 1), hf1_s_);                         \
         (prev_v) = he_;                                                                                                          \
         const __m512i lfa_ = _mm512_permutex2var_epi32(em1_, interleave_lo, ho_);                                                \
         const __m512i lfb_ = _mm512_permutex2var_epi32(em1_, interleave_hi, ho_);                                                \
-        const __m512i hc_a_ = _mm512_loadu_si512((const void*)((h0p) + x));                                                      \
-        (ea) = _mm512_sub_epi32(                                                                                                 \
-            lfa_,                                                                                                                \
-            _mm512_srai_epi32(_mm512_add_epi32(_mm512_add_epi32(hc_a_, _mm512_loadu_si512((const void*)((h1p) + x))), two), 2)); \
-        (da) = _mm512_add_epi32(hc_a_,                                                                                           \
-                                _mm512_srai_epi32(_mm512_add_epi32(_mm512_loadu_si512((const void*)((p0p) + x)), (ea)), 1));     \
-        _mm512_storeu_si512((void*)((o2p) + x), (ea));                                                                           \
-        const __m512i hc_b_ = _mm512_loadu_si512((const void*)((h0p) + x + 16));                                                 \
-        (eb) = _mm512_sub_epi32(                                                                                                 \
-            lfb_,                                                                                                                \
-            _mm512_srai_epi32(_mm512_add_epi32(_mm512_add_epi32(hc_b_, _mm512_loadu_si512((const void*)((h1p) + x + 16))), two), \
-                              2));                                                                                               \
-        (db) = _mm512_add_epi32(                                                                                                 \
-            hc_b_, _mm512_srai_epi32(_mm512_add_epi32(_mm512_loadu_si512((const void*)((p0p) + x + 16)), (eb)), 1));             \
-        _mm512_storeu_si512((void*)((o2p) + x + 16), (eb));                                                                      \
+        if (all_dense || (h0p) != NULL) {                                                                                        \
+            const __m512i hc_a_ = _mm512_loadu_si512((const void*)((h0p) + x));                                                  \
+            (ea) = _mm512_sub_epi32(                                                                                             \
+                lfa_,                                                                                                            \
+                _mm512_srai_epi32(_mm512_add_epi32(_mm512_add_epi32(hc_a_, _mm512_loadu_si512((const void*)((h1p) + x))), two),  \
+                                  2));                                                                                           \
+            (da) = _mm512_add_epi32(                                                                                             \
+                hc_a_, _mm512_srai_epi32(_mm512_add_epi32(_mm512_loadu_si512((const void*)((p0p) + x)), (ea)), 1));              \
+            _mm512_storeu_si512((void*)((o2p) + x), (ea));                                                                       \
+            const __m512i hc_b_ = _mm512_loadu_si512((const void*)((h0p) + x + 16));                                             \
+            (eb) = _mm512_sub_epi32(                                                                                             \
+                lfb_,                                                                                                            \
+                _mm512_srai_epi32(                                                                                               \
+                    _mm512_add_epi32(_mm512_add_epi32(hc_b_, _mm512_loadu_si512((const void*)((h1p) + x + 16))), two), 2));      \
+            (db) = _mm512_add_epi32(                                                                                             \
+                hc_b_, _mm512_srai_epi32(_mm512_add_epi32(_mm512_loadu_si512((const void*)((p0p) + x + 16)), (eb)), 1));         \
+            _mm512_storeu_si512((void*)((o2p) + x + 16), (eb));                                                                  \
+        }                                                                                                                        \
+        else {                                                                                                                   \
+            (ea) = lfa_;                                                                                                         \
+            (da) = _mm512_srai_epi32(_mm512_add_epi32(_mm512_loadu_si512((const void*)((p0p) + x)), (ea)), 1);                   \
+            _mm512_storeu_si512((void*)((o2p) + x), (ea));                                                                       \
+            (eb) = lfb_;                                                                                                         \
+            (db) = _mm512_srai_epi32(_mm512_add_epi32(_mm512_loadu_si512((const void*)((p0p) + x + 16)), (eb)), 1);              \
+            _mm512_storeu_si512((void*)((o2p) + x + 16), (eb));                                                                  \
+        }                                                                                                                        \
     } while (0)
 
 #define IDWT_RCT_OUT_PAIR_8BIT_AVX512(a0, a1, a2, b0, b1, b2, dst0, dst1, dst2)                                        \
@@ -2523,12 +2654,61 @@ static INLINE void idwt_vert_rct_out_scalar_8bit_avx512(const int32_t lf_val[3],
         _mm256_storeu_si256((__m256i*)((dst2) + x), _mm256_inserti128_si256(_mm256_castsi128_si256(pb_a_), pb_b_, 1)); \
     } while (0)
 
+#define IDWT_RCT_OUT_PAIR_16BIT_AVX512(a0, a1, a2, b0, b1, b2, dst0, dst1, dst2)                                       \
+    do {                                                                                                               \
+        const __m512i ga_ = _mm512_sub_epi32((a0), _mm512_srai_epi32(_mm512_add_epi32((a1), (a2)), 2));                \
+        const __m512i ra_ = _mm512_add_epi32(ga_, (a2));                                                               \
+        const __m512i ba_ = _mm512_add_epi32(ga_, (a1));                                                               \
+        const __m512i gb_ = _mm512_sub_epi32((b0), _mm512_srai_epi32(_mm512_add_epi32((b1), (b2)), 2));                \
+        const __m512i rb_ = _mm512_add_epi32(gb_, (b2));                                                               \
+        const __m512i bb_ = _mm512_add_epi32(gb_, (b1));                                                               \
+        const __m512i sra_ = dzeta_imm == 0                                                                            \
+            ? _mm512_add_epi32(ra_, round_v)                                                                           \
+            : (dzeta_imm > 0 ? _mm512_srai_epi32(_mm512_add_epi32(ra_, round_v), (unsigned int)dzeta_imm)              \
+                             : _mm512_srai_epi32(_mm512_add_epi32(ra_, round_v), (unsigned int)dzeta));                \
+        const __m512i sga_ = dzeta_imm == 0                                                                            \
+            ? _mm512_add_epi32(ga_, round_v)                                                                           \
+            : (dzeta_imm > 0 ? _mm512_srai_epi32(_mm512_add_epi32(ga_, round_v), (unsigned int)dzeta_imm)              \
+                             : _mm512_srai_epi32(_mm512_add_epi32(ga_, round_v), (unsigned int)dzeta));                \
+        const __m512i sba_ = dzeta_imm == 0                                                                            \
+            ? _mm512_add_epi32(ba_, round_v)                                                                           \
+            : (dzeta_imm > 0 ? _mm512_srai_epi32(_mm512_add_epi32(ba_, round_v), (unsigned int)dzeta_imm)              \
+                             : _mm512_srai_epi32(_mm512_add_epi32(ba_, round_v), (unsigned int)dzeta));                \
+        const __m512i srb_ = dzeta_imm == 0                                                                            \
+            ? _mm512_add_epi32(rb_, round_v)                                                                           \
+            : (dzeta_imm > 0 ? _mm512_srai_epi32(_mm512_add_epi32(rb_, round_v), (unsigned int)dzeta_imm)              \
+                             : _mm512_srai_epi32(_mm512_add_epi32(rb_, round_v), (unsigned int)dzeta));                \
+        const __m512i sgb_ = dzeta_imm == 0                                                                            \
+            ? _mm512_add_epi32(gb_, round_v)                                                                           \
+            : (dzeta_imm > 0 ? _mm512_srai_epi32(_mm512_add_epi32(gb_, round_v), (unsigned int)dzeta_imm)              \
+                             : _mm512_srai_epi32(_mm512_add_epi32(gb_, round_v), (unsigned int)dzeta));                \
+        const __m512i sbb_ = dzeta_imm == 0                                                                            \
+            ? _mm512_add_epi32(bb_, round_v)                                                                           \
+            : (dzeta_imm > 0 ? _mm512_srai_epi32(_mm512_add_epi32(bb_, round_v), (unsigned int)dzeta_imm)              \
+                             : _mm512_srai_epi32(_mm512_add_epi32(bb_, round_v), (unsigned int)dzeta));                \
+        __m512i pr_ = _mm512_permutexvar_epi64(                                                                        \
+            pack_perm, _mm512_packus_epi32(_mm512_min_epi32(sra_, max_v), _mm512_min_epi32(srb_, max_v)));             \
+        __m512i pg_ = _mm512_permutexvar_epi64(                                                                        \
+            pack_perm, _mm512_packus_epi32(_mm512_min_epi32(sga_, max_v), _mm512_min_epi32(sgb_, max_v)));             \
+        __m512i pb_ = _mm512_permutexvar_epi64(                                                                        \
+            pack_perm, _mm512_packus_epi32(_mm512_min_epi32(sba_, max_v), _mm512_min_epi32(sbb_, max_v)));             \
+        if (has_msb) {                                                                                                 \
+            pr_ = _mm512_slli_epi16(pr_, (unsigned int)msb_shift);                                                     \
+            pg_ = _mm512_slli_epi16(pg_, (unsigned int)msb_shift);                                                     \
+            pb_ = _mm512_slli_epi16(pb_, (unsigned int)msb_shift);                                                     \
+        }                                                                                                              \
+        _mm512_storeu_si512((void*)((dst0) + x), pr_);                                                                 \
+        _mm512_storeu_si512((void*)((dst1) + x), pg_);                                                                 \
+        _mm512_storeu_si512((void*)((dst2) + x), pb_);                                                                 \
+    } while (0)
+
 static SVT_ALWAYS_INLINE void idwt_hv_rct_out_8bit_loop_avx512(const int32_t* lf_p[3], const int16_t* hf_p[3],
                                                                const int32_t* in_hf0[3], const int32_t* in_hf1[3],
                                                                const int32_t* in_out0[3], int32_t* out2[3], uint8_t* img_odd[3],
                                                                uint8_t* img_even[3], __m512i prev_vec[3], int32_t simd_batch_512,
                                                                uint8_t shift, int32_t dzeta, __m512i round_v, __m512i max_v,
-                                                               const int shift_mode, const int dzeta_imm, const int exact_even) {
+                                                               const int shift_mode, const int dzeta_imm, const int exact_even,
+                                                               const int all_dense) {
     assert(simd_batch_512 > 0);
     const int32_t *lf0 = lf_p[0], *lf1 = lf_p[1], *lf2 = lf_p[2];
     const int16_t *hf0 = hf_p[0], *hf1 = hf_p[1], *hf2 = hf_p[2];
@@ -2547,61 +2727,20 @@ static SVT_ALWAYS_INLINE void idwt_hv_rct_out_8bit_loop_avx512(const int32_t* lf
     const __m512i zero_v = _mm512_setzero_si512();
     const uint8_t shift_m2 = (uint8_t)(shift - 2u);
 
-    __m512i hf1_raw0 = _mm512_cvtepi16_epi32(_mm256_loadu_si256((const __m256i*)hf0));
-    __m512i hf1_raw1 = _mm512_cvtepi16_epi32(_mm256_loadu_si256((const __m256i*)hf1));
-    __m512i hf1_raw2 = _mm512_cvtepi16_epi32(_mm256_loadu_si256((const __m256i*)hf2));
+    __m512i hf1_raw0 = (all_dense || hf0) ? _mm512_cvtepi16_epi32(_mm256_loadu_si256((const __m256i*)hf0)) : zero_v;
+    __m512i hf1_raw1 = (all_dense || hf1) ? _mm512_cvtepi16_epi32(_mm256_loadu_si256((const __m256i*)hf1)) : zero_v;
+    __m512i hf1_raw2 = (all_dense || hf2) ? _mm512_cvtepi16_epi32(_mm256_loadu_si256((const __m256i*)hf2)) : zero_v;
     const int32_t main_iters = simd_batch_512 - 1;
     uint32_t x = 0;
 
     for (int32_t i = 0; i < main_iters; i++) {
         __m512i e0a, d0a, e0b, d0b, e1a, d1a, e1b, d1b, e2a, d2a, e2b, d2b;
-        const __m512i hfn0 = _mm512_cvtepi16_epi32(_mm256_loadu_si256((const __m256i*)(hf0 + 16)));
-        IDWT_HV_RCT_COMP_AVX512(_mm512_loadu_si512((const void*)(lf0 + 1)),
-                                hf1_raw0,
-                                _mm512_alignr_epi32(hfn0, hf1_raw0, 1),
-                                pv0,
-                                h0_0,
-                                h1_0,
-                                p0_0,
-                                o2_0,
-                                e0a,
-                                d0a,
-                                e0b,
-                                d0b,
-                                0);
-        hf1_raw0 = hfn0;
-
-        const __m512i hfn1 = _mm512_cvtepi16_epi32(_mm256_loadu_si256((const __m256i*)(hf1 + 16)));
-        IDWT_HV_RCT_COMP_AVX512(_mm512_loadu_si512((const void*)(lf1 + 1)),
-                                hf1_raw1,
-                                _mm512_alignr_epi32(hfn1, hf1_raw1, 1),
-                                pv1,
-                                h0_1,
-                                h1_1,
-                                p0_1,
-                                o2_1,
-                                e1a,
-                                d1a,
-                                e1b,
-                                d1b,
-                                0);
-        hf1_raw1 = hfn1;
-
-        const __m512i hfn2 = _mm512_cvtepi16_epi32(_mm256_loadu_si256((const __m256i*)(hf2 + 16)));
-        IDWT_HV_RCT_COMP_AVX512(_mm512_loadu_si512((const void*)(lf2 + 1)),
-                                hf1_raw2,
-                                _mm512_alignr_epi32(hfn2, hf1_raw2, 1),
-                                pv2,
-                                h0_2,
-                                h1_2,
-                                p0_2,
-                                o2_2,
-                                e2a,
-                                d2a,
-                                e2b,
-                                d2b,
-                                0);
-        hf1_raw2 = hfn2;
+        IDWT_HV_RCT_COMP_AVX512(
+            _mm512_loadu_si512((const void*)(lf0 + 1)), hf0, hf1_raw0, pv0, h0_0, h1_0, p0_0, o2_0, e0a, d0a, e0b, d0b, 0, 0);
+        IDWT_HV_RCT_COMP_AVX512(
+            _mm512_loadu_si512((const void*)(lf1 + 1)), hf1, hf1_raw1, pv1, h0_1, h1_1, p0_1, o2_1, e1a, d1a, e1b, d1b, 0, 0);
+        IDWT_HV_RCT_COMP_AVX512(
+            _mm512_loadu_si512((const void*)(lf2 + 1)), hf2, hf1_raw2, pv2, h0_2, h1_2, p0_2, o2_2, e2a, d2a, e2b, d2b, 0, 0);
 
         IDWT_RCT_OUT_PAIR_8BIT_AVX512(d0a, d1a, d2a, d0b, d1b, d2b, io0, io1, io2);
         IDWT_RCT_OUT_PAIR_8BIT_AVX512(e0a, e1a, e2a, e0b, e1b, e2b, ie0, ie1, ie2);
@@ -2610,9 +2749,6 @@ static SVT_ALWAYS_INLINE void idwt_hv_rct_out_8bit_loop_avx512(const int32_t* lf
         lf0 += 16;
         lf1 += 16;
         lf2 += 16;
-        hf0 += 16;
-        hf1 += 16;
-        hf2 += 16;
     }
 
     /* Peeled final vector iteration. */
@@ -2620,21 +2756,15 @@ static SVT_ALWAYS_INLINE void idwt_hv_rct_out_8bit_loop_avx512(const int32_t* lf
         __m512i e0a, d0a, e0b, d0b, e1a, d1a, e1b, d1b, e2a, d2a, e2b, d2b;
         const __m512i lfv0 = exact_even ? _mm512_maskz_loadu_epi32((__mmask16)0x7FFFu, lf0 + 1)
                                         : _mm512_loadu_si512((const void*)(lf0 + 1));
-        const __m512i hfn0 = exact_even ? zero_v : _mm512_set1_epi32((int32_t)hf0[16]);
-        IDWT_HV_RCT_COMP_AVX512(
-            lfv0, hf1_raw0, _mm512_alignr_epi32(hfn0, hf1_raw0, 1), pv0, h0_0, h1_0, p0_0, o2_0, e0a, d0a, e0b, d0b, exact_even);
+        IDWT_HV_RCT_COMP_AVX512(lfv0, hf0, hf1_raw0, pv0, h0_0, h1_0, p0_0, o2_0, e0a, d0a, e0b, d0b, 1, exact_even);
 
         const __m512i lfv1 = exact_even ? _mm512_maskz_loadu_epi32((__mmask16)0x7FFFu, lf1 + 1)
                                         : _mm512_loadu_si512((const void*)(lf1 + 1));
-        const __m512i hfn1 = exact_even ? zero_v : _mm512_set1_epi32((int32_t)hf1[16]);
-        IDWT_HV_RCT_COMP_AVX512(
-            lfv1, hf1_raw1, _mm512_alignr_epi32(hfn1, hf1_raw1, 1), pv1, h0_1, h1_1, p0_1, o2_1, e1a, d1a, e1b, d1b, exact_even);
+        IDWT_HV_RCT_COMP_AVX512(lfv1, hf1, hf1_raw1, pv1, h0_1, h1_1, p0_1, o2_1, e1a, d1a, e1b, d1b, 1, exact_even);
 
         const __m512i lfv2 = exact_even ? _mm512_maskz_loadu_epi32((__mmask16)0x7FFFu, lf2 + 1)
                                         : _mm512_loadu_si512((const void*)(lf2 + 1));
-        const __m512i hfn2 = exact_even ? zero_v : _mm512_set1_epi32((int32_t)hf2[16]);
-        IDWT_HV_RCT_COMP_AVX512(
-            lfv2, hf1_raw2, _mm512_alignr_epi32(hfn2, hf1_raw2, 1), pv2, h0_2, h1_2, p0_2, o2_2, e2a, d2a, e2b, d2b, exact_even);
+        IDWT_HV_RCT_COMP_AVX512(lfv2, hf2, hf1_raw2, pv2, h0_2, h1_2, p0_2, o2_2, e2a, d2a, e2b, d2b, 1, exact_even);
 
         IDWT_RCT_OUT_PAIR_8BIT_AVX512(d0a, d1a, d2a, d0b, d1b, d2b, io0, io1, io2);
         IDWT_RCT_OUT_PAIR_8BIT_AVX512(e0a, e1a, e2a, e0b, e1b, e2b, ie0, ie1, ie2);
@@ -2642,9 +2772,91 @@ static SVT_ALWAYS_INLINE void idwt_hv_rct_out_8bit_loop_avx512(const int32_t* lf
         lf0 += 16;
         lf1 += 16;
         lf2 += 16;
-        hf0 += 16;
-        hf1 += 16;
-        hf2 += 16;
+    }
+
+    lf_p[0] = lf0;
+    lf_p[1] = lf1;
+    lf_p[2] = lf2;
+    hf_p[0] = hf0;
+    hf_p[1] = hf1;
+    hf_p[2] = hf2;
+    prev_vec[0] = pv0;
+    prev_vec[1] = pv1;
+    prev_vec[2] = pv2;
+}
+
+static SVT_ALWAYS_INLINE void idwt_hv_rct_out_16bit_loop_avx512(const int32_t* lf_p[3], const int16_t* hf_p[3],
+                                                                const int32_t* in_hf0[3], const int32_t* in_hf1[3],
+                                                                const int32_t* in_out0[3], int32_t* out2[3], uint16_t* img_odd[3],
+                                                                uint16_t* img_even[3], __m512i prev_vec[3],
+                                                                int32_t simd_batch_512, uint8_t shift, int32_t dzeta,
+                                                                __m512i round_v, __m512i max_v, int32_t msb_shift,
+                                                                const int shift_mode, const int dzeta_imm, const int has_msb,
+                                                                const int exact_even, const int all_dense) {
+    assert(simd_batch_512 > 0);
+    const int32_t *lf0 = lf_p[0], *lf1 = lf_p[1], *lf2 = lf_p[2];
+    const int16_t *hf0 = hf_p[0], *hf1 = hf_p[1], *hf2 = hf_p[2];
+    const int32_t *h0_0 = in_hf0[0], *h0_1 = in_hf0[1], *h0_2 = in_hf0[2];
+    const int32_t *h1_0 = in_hf1[0], *h1_1 = in_hf1[1], *h1_2 = in_hf1[2];
+    const int32_t *p0_0 = in_out0[0], *p0_1 = in_out0[1], *p0_2 = in_out0[2];
+    int32_t *o2_0 = out2[0], *o2_1 = out2[1], *o2_2 = out2[2];
+    uint16_t *io0 = img_odd[0], *io1 = img_odd[1], *io2 = img_odd[2];
+    uint16_t *ie0 = img_even[0], *ie1 = img_even[1], *ie2 = img_even[2];
+
+    __m512i pv0 = prev_vec[0], pv1 = prev_vec[1], pv2 = prev_vec[2];
+    const __m512i interleave_lo = _mm512_setr_epi32(0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23);
+    const __m512i interleave_hi = _mm512_setr_epi32(8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31);
+    const __m512i pack_perm = _mm512_setr_epi64(0, 2, 4, 6, 1, 3, 5, 7);
+    const __m512i dup14_idx = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 14);
+    const __m512i two = _mm512_set1_epi32(2);
+    const __m512i zero_v = _mm512_setzero_si512();
+    const uint8_t shift_m2 = (uint8_t)(shift - 2u);
+
+    __m512i hf1_raw0 = (all_dense || hf0) ? _mm512_cvtepi16_epi32(_mm256_loadu_si256((const __m256i*)hf0)) : zero_v;
+    __m512i hf1_raw1 = (all_dense || hf1) ? _mm512_cvtepi16_epi32(_mm256_loadu_si256((const __m256i*)hf1)) : zero_v;
+    __m512i hf1_raw2 = (all_dense || hf2) ? _mm512_cvtepi16_epi32(_mm256_loadu_si256((const __m256i*)hf2)) : zero_v;
+    const int32_t main_iters = simd_batch_512 - 1;
+    uint32_t x = 0;
+
+    for (int32_t i = 0; i < main_iters; i++) {
+        __m512i e0a, d0a, e0b, d0b, e1a, d1a, e1b, d1b, e2a, d2a, e2b, d2b;
+        IDWT_HV_RCT_COMP_AVX512(
+            _mm512_loadu_si512((const void*)(lf0 + 1)), hf0, hf1_raw0, pv0, h0_0, h1_0, p0_0, o2_0, e0a, d0a, e0b, d0b, 0, 0);
+        IDWT_HV_RCT_COMP_AVX512(
+            _mm512_loadu_si512((const void*)(lf1 + 1)), hf1, hf1_raw1, pv1, h0_1, h1_1, p0_1, o2_1, e1a, d1a, e1b, d1b, 0, 0);
+        IDWT_HV_RCT_COMP_AVX512(
+            _mm512_loadu_si512((const void*)(lf2 + 1)), hf2, hf1_raw2, pv2, h0_2, h1_2, p0_2, o2_2, e2a, d2a, e2b, d2b, 0, 0);
+
+        IDWT_RCT_OUT_PAIR_16BIT_AVX512(d0a, d1a, d2a, d0b, d1b, d2b, io0, io1, io2);
+        IDWT_RCT_OUT_PAIR_16BIT_AVX512(e0a, e1a, e2a, e0b, e1b, e2b, ie0, ie1, ie2);
+
+        x += 32;
+        lf0 += 16;
+        lf1 += 16;
+        lf2 += 16;
+    }
+
+    /* Peeled final vector iteration. */
+    {
+        __m512i e0a, d0a, e0b, d0b, e1a, d1a, e1b, d1b, e2a, d2a, e2b, d2b;
+        const __m512i lfv0 = exact_even ? _mm512_maskz_loadu_epi32((__mmask16)0x7FFFu, lf0 + 1)
+                                        : _mm512_loadu_si512((const void*)(lf0 + 1));
+        IDWT_HV_RCT_COMP_AVX512(lfv0, hf0, hf1_raw0, pv0, h0_0, h1_0, p0_0, o2_0, e0a, d0a, e0b, d0b, 1, exact_even);
+
+        const __m512i lfv1 = exact_even ? _mm512_maskz_loadu_epi32((__mmask16)0x7FFFu, lf1 + 1)
+                                        : _mm512_loadu_si512((const void*)(lf1 + 1));
+        IDWT_HV_RCT_COMP_AVX512(lfv1, hf1, hf1_raw1, pv1, h0_1, h1_1, p0_1, o2_1, e1a, d1a, e1b, d1b, 1, exact_even);
+
+        const __m512i lfv2 = exact_even ? _mm512_maskz_loadu_epi32((__mmask16)0x7FFFu, lf2 + 1)
+                                        : _mm512_loadu_si512((const void*)(lf2 + 1));
+        IDWT_HV_RCT_COMP_AVX512(lfv2, hf2, hf1_raw2, pv2, h0_2, h1_2, p0_2, o2_2, e2a, d2a, e2b, d2b, 1, exact_even);
+
+        IDWT_RCT_OUT_PAIR_16BIT_AVX512(d0a, d1a, d2a, d0b, d1b, d2b, io0, io1, io2);
+        IDWT_RCT_OUT_PAIR_16BIT_AVX512(e0a, e1a, e2a, e0b, e1b, e2b, ie0, ie1, ie2);
+
+        lf0 += 16;
+        lf1 += 16;
+        lf2 += 16;
     }
 
     lf_p[0] = lf0;
@@ -2659,6 +2871,7 @@ static SVT_ALWAYS_INLINE void idwt_hv_rct_out_8bit_loop_avx512(const int32_t* lf
 }
 #undef IDWT_HV_RCT_COMP_AVX512
 #undef IDWT_RCT_OUT_PAIR_8BIT_AVX512
+#undef IDWT_RCT_OUT_PAIR_16BIT_AVX512
 
 static IDWT_NOINLINE void idwt_hv_rct_out_8bit_cold_avx512(const int32_t* lf_p[3], const int16_t* hf_p[3],
                                                            const int32_t* in_hf0[3], const int32_t* in_hf1[3],
@@ -2669,7 +2882,7 @@ static IDWT_NOINLINE void idwt_hv_rct_out_8bit_cold_avx512(const int32_t* lf_p[3
     if ((len & 31u) == 0 && len >= 32u && shift == 0 && dzeta == 0) {
         const int32_t vec_iters = (int32_t)(len >> 5);
         idwt_hv_rct_out_8bit_loop_avx512(
-            lf_p, hf_p, in_hf0, in_hf1, in_out0, out2, img_odd, img_even, prev_vec, vec_iters, 0, 0, round_v, max_v, 0, 0, 1);
+            lf_p, hf_p, in_hf0, in_hf1, in_out0, out2, img_odd, img_even, prev_vec, vec_iters, 0, 0, round_v, max_v, 0, 0, 1, 0);
         return;
     }
 
@@ -2691,6 +2904,7 @@ static IDWT_NOINLINE void idwt_hv_rct_out_8bit_cold_avx512(const int32_t* lf_p[3
                                          max_v,
                                          -1,
                                          -1,
+                                         0,
                                          0);
         for (uint32_t c = 0; c < 3; c++) {
             prev_even[c] = _mm_extract_epi32(_mm512_extracti32x4_epi32(prev_vec[c], 3), 3);
@@ -2702,11 +2916,15 @@ static IDWT_NOINLINE void idwt_hv_rct_out_8bit_cold_avx512(const int32_t* lf_p[3
     for (; x + 3 < len; x += 2) {
         int32_t odd_val[3], next_even[3];
         for (uint32_t c = 0; c < 3; c++) {
-            next_even[c] = lf_p[c][1] - (((LSHIFT32(hf_p[c][0], shift)) + LSHIFT32(hf_p[c][1], shift) + 2) >> 2);
-            odd_val[c] = LSHIFT32(hf_p[c][0], shift) + ((prev_even[c] + next_even[c]) >> 1);
+            const int32_t h0 = hf_p[c] ? LSHIFT32(hf_p[c][0], shift) : 0;
+            const int32_t h1 = hf_p[c] ? LSHIFT32(hf_p[c][1], shift) : 0;
+            next_even[c] = lf_p[c][1] - ((h0 + h1 + 2) >> 2);
+            odd_val[c] = h0 + ((prev_even[c] + next_even[c]) >> 1);
             prev_even[c] = next_even[c];
             lf_p[c]++;
-            hf_p[c]++;
+            if (hf_p[c]) {
+                hf_p[c]++;
+            }
         }
         idwt_vert_rct_out_scalar_8bit_avx512(odd_val, x + 1, in_hf0, in_hf1, in_out0, out2, img_odd, img_even, round, dzeta, m);
         idwt_vert_rct_out_scalar_8bit_avx512(next_even, x + 2, in_hf0, in_hf1, in_out0, out2, img_odd, img_even, round, dzeta, m);
@@ -2714,8 +2932,9 @@ static IDWT_NOINLINE void idwt_hv_rct_out_8bit_cold_avx512(const int32_t* lf_p[3
     if (len & 1u) {
         int32_t odd_val[3], next_even[3];
         for (uint32_t c = 0; c < 3; c++) {
-            next_even[c] = lf_p[c][1] - (((LSHIFT32(hf_p[c][0], shift)) + 1) >> 1);
-            odd_val[c] = LSHIFT32(hf_p[c][0], shift) + ((prev_even[c] + next_even[c]) >> 1);
+            const int32_t h0 = hf_p[c] ? LSHIFT32(hf_p[c][0], shift) : 0;
+            next_even[c] = lf_p[c][1] - ((h0 + 1) >> 1);
+            odd_val[c] = h0 + ((prev_even[c] + next_even[c]) >> 1);
         }
         idwt_vert_rct_out_scalar_8bit_avx512(odd_val, x + 1, in_hf0, in_hf1, in_out0, out2, img_odd, img_even, round, dzeta, m);
         idwt_vert_rct_out_scalar_8bit_avx512(next_even, x + 2, in_hf0, in_hf1, in_out0, out2, img_odd, img_even, round, dzeta, m);
@@ -2723,7 +2942,8 @@ static IDWT_NOINLINE void idwt_hv_rct_out_8bit_cold_avx512(const int32_t* lf_p[3
     else {
         int32_t odd_val[3];
         for (uint32_t c = 0; c < 3; c++) {
-            odd_val[c] = LSHIFT32(hf_p[c][0], shift) + prev_even[c];
+            const int32_t h0 = hf_p[c] ? LSHIFT32(hf_p[c][0], shift) : 0;
+            odd_val[c] = h0 + prev_even[c];
         }
         idwt_vert_rct_out_scalar_8bit_avx512(odd_val, x + 1, in_hf0, in_hf1, in_out0, out2, img_odd, img_even, round, dzeta, m);
     }
@@ -2745,14 +2965,54 @@ void idwt_horiz_lf32_hf16_vert_rct_output_8bit_avx512(const int32_t* in_lf[3], c
     int32_t prev_even[3];
     __m512i prev_vec[3];
     for (uint32_t c = 0; c < 3; c++) {
-        prev_even[c] = lf_p[c][0] - (((LSHIFT32(hf_p[c][0], shift)) + 1) >> 1);
+        assert((in_hf0[c] == NULL) == (in_hf1[c] == NULL));
+        prev_even[c] = hf_p[c] ? (lf_p[c][0] - (((LSHIFT32(hf_p[c][0], shift)) + 1) >> 1)) : lf_p[c][0];
         prev_vec[c] = _mm512_set1_epi32(prev_even[c]);
     }
 
     if ((len & 31u) == 0 && len >= 32u && shift == 8 && dzeta == 12) {
         const int32_t vec_iters = (int32_t)(len >> 5);
-        idwt_hv_rct_out_8bit_loop_avx512(
-            lf_p, hf_p, in_hf0, in_hf1, in_out0, out2, img_odd, img_even, prev_vec, vec_iters, 8, 12, round_v, max_v, 8, 12, 1);
+        const int all_dense = (hf_p[0] && hf_p[1] && hf_p[2] && in_hf0[0] && in_hf0[1] && in_hf0[2]);
+        if (all_dense) {
+            idwt_hv_rct_out_8bit_loop_avx512(lf_p,
+                                             hf_p,
+                                             in_hf0,
+                                             in_hf1,
+                                             in_out0,
+                                             out2,
+                                             img_odd,
+                                             img_even,
+                                             prev_vec,
+                                             vec_iters,
+                                             8,
+                                             12,
+                                             round_v,
+                                             max_v,
+                                             8,
+                                             12,
+                                             1,
+                                             1);
+        }
+        else {
+            idwt_hv_rct_out_8bit_loop_avx512(lf_p,
+                                             hf_p,
+                                             in_hf0,
+                                             in_hf1,
+                                             in_out0,
+                                             out2,
+                                             img_odd,
+                                             img_even,
+                                             prev_vec,
+                                             vec_iters,
+                                             8,
+                                             12,
+                                             round_v,
+                                             max_v,
+                                             8,
+                                             12,
+                                             1,
+                                             0);
+        }
         return;
     }
 
@@ -2773,4 +3033,198 @@ void idwt_horiz_lf32_hf16_vert_rct_output_8bit_avx512(const int32_t* in_lf[3], c
                                      m,
                                      round_v,
                                      max_v);
+}
+
+static IDWT_NOINLINE void idwt_hv_rct_out_16bit_cold_avx512(const int32_t* lf_p[3], const int16_t* hf_p[3],
+                                                            const int32_t* in_hf0[3], const int32_t* in_hf1[3],
+                                                            const int32_t* in_out0[3], int32_t* out2[3], uint16_t* img_odd[3],
+                                                            uint16_t* img_even[3], int32_t prev_even[3], __m512i prev_vec[3],
+                                                            uint32_t len, uint8_t shift, int32_t dzeta, int32_t round, int32_t m,
+                                                            int32_t msb_shift, __m512i round_v, __m512i max_v) {
+    if ((len & 31u) == 0 && len >= 32u && !msb_shift && shift == 0 && dzeta == 0) {
+        const int32_t vec_iters = (int32_t)(len >> 5);
+        idwt_hv_rct_out_16bit_loop_avx512(lf_p,
+                                          hf_p,
+                                          in_hf0,
+                                          in_hf1,
+                                          in_out0,
+                                          out2,
+                                          img_odd,
+                                          img_even,
+                                          prev_vec,
+                                          vec_iters,
+                                          0,
+                                          0,
+                                          round_v,
+                                          max_v,
+                                          0,
+                                          0,
+                                          0,
+                                          0,
+                                          1,
+                                          0);
+        return;
+    }
+
+    const int32_t simd_batch_512 = (int32_t)((len - 2u) / 32u);
+    if (simd_batch_512 > 0) {
+        idwt_hv_rct_out_16bit_loop_avx512(lf_p,
+                                          hf_p,
+                                          in_hf0,
+                                          in_hf1,
+                                          in_out0,
+                                          out2,
+                                          img_odd,
+                                          img_even,
+                                          prev_vec,
+                                          simd_batch_512,
+                                          shift,
+                                          dzeta,
+                                          round_v,
+                                          max_v,
+                                          msb_shift,
+                                          -1,
+                                          -1,
+                                          msb_shift != 0,
+                                          0,
+                                          0);
+        for (uint32_t c = 0; c < 3; c++) {
+            prev_even[c] = _mm_extract_epi32(_mm512_extracti32x4_epi32(prev_vec[c], 3), 3);
+        }
+    }
+
+    uint32_t x = (uint32_t)simd_batch_512 * 32u;
+    idwt_vert_rct_out_scalar_16bit_avx512(
+        prev_even, x, in_hf0, in_hf1, in_out0, out2, img_odd, img_even, round, dzeta, m, msb_shift);
+    for (; x + 3 < len; x += 2) {
+        int32_t odd_val[3], next_even[3];
+        for (uint32_t c = 0; c < 3; c++) {
+            const int32_t h0 = hf_p[c] ? LSHIFT32(hf_p[c][0], shift) : 0;
+            const int32_t h1 = hf_p[c] ? LSHIFT32(hf_p[c][1], shift) : 0;
+            next_even[c] = lf_p[c][1] - ((h0 + h1 + 2) >> 2);
+            odd_val[c] = h0 + ((prev_even[c] + next_even[c]) >> 1);
+            prev_even[c] = next_even[c];
+            lf_p[c]++;
+            if (hf_p[c]) {
+                hf_p[c]++;
+            }
+        }
+        idwt_vert_rct_out_scalar_16bit_avx512(
+            odd_val, x + 1, in_hf0, in_hf1, in_out0, out2, img_odd, img_even, round, dzeta, m, msb_shift);
+        idwt_vert_rct_out_scalar_16bit_avx512(
+            next_even, x + 2, in_hf0, in_hf1, in_out0, out2, img_odd, img_even, round, dzeta, m, msb_shift);
+    }
+    if (len & 1u) {
+        int32_t odd_val[3], next_even[3];
+        for (uint32_t c = 0; c < 3; c++) {
+            const int32_t h0 = hf_p[c] ? LSHIFT32(hf_p[c][0], shift) : 0;
+            next_even[c] = lf_p[c][1] - ((h0 + 1) >> 1);
+            odd_val[c] = h0 + ((prev_even[c] + next_even[c]) >> 1);
+        }
+        idwt_vert_rct_out_scalar_16bit_avx512(
+            odd_val, x + 1, in_hf0, in_hf1, in_out0, out2, img_odd, img_even, round, dzeta, m, msb_shift);
+        idwt_vert_rct_out_scalar_16bit_avx512(
+            next_even, x + 2, in_hf0, in_hf1, in_out0, out2, img_odd, img_even, round, dzeta, m, msb_shift);
+    }
+    else {
+        int32_t odd_val[3];
+        for (uint32_t c = 0; c < 3; c++) {
+            const int32_t h0 = hf_p[c] ? LSHIFT32(hf_p[c][0], shift) : 0;
+            odd_val[c] = h0 + prev_even[c];
+        }
+        idwt_vert_rct_out_scalar_16bit_avx512(
+            odd_val, x + 1, in_hf0, in_hf1, in_out0, out2, img_odd, img_even, round, dzeta, m, msb_shift);
+    }
+}
+
+void idwt_horiz_lf32_hf16_vert_rct_output_16bit_avx512(const int32_t* in_lf[3], const int16_t* in_hf[3], const int32_t* in_hf0[3],
+                                                       const int32_t* in_hf1[3], const int32_t* in_out0[3], int32_t* out2[3],
+                                                       uint16_t* img_odd[3], uint16_t* img_even[3], uint32_t len, uint8_t shift,
+                                                       uint32_t bw, uint32_t depth, uint8_t msb_aligned) {
+    assert(len >= 2);
+    const int32_t dzeta = (int32_t)(bw - depth);
+    const int32_t round = (int32_t)(((1u << bw) >> 1) + ((1u << dzeta) >> 1));
+    const int32_t m = (1 << depth) - 1;
+    const int32_t msb_shift = msb_aligned ? (int32_t)(16u - depth) : 0;
+    const __m512i round_v = _mm512_set1_epi32(round);
+    const __m512i max_v = _mm512_set1_epi32(m);
+
+    const int32_t* lf_p[3] = {in_lf[0], in_lf[1], in_lf[2]};
+    const int16_t* hf_p[3] = {in_hf[0], in_hf[1], in_hf[2]};
+    int32_t prev_even[3];
+    __m512i prev_vec[3];
+    for (uint32_t c = 0; c < 3; c++) {
+        assert((in_hf0[c] == NULL) == (in_hf1[c] == NULL));
+        prev_even[c] = hf_p[c] ? (lf_p[c][0] - (((LSHIFT32(hf_p[c][0], shift)) + 1) >> 1)) : lf_p[c][0];
+        prev_vec[c] = _mm512_set1_epi32(prev_even[c]);
+    }
+
+    if ((len & 31u) == 0 && len >= 32u && !msb_shift && shift == 8 && dzeta == 10) {
+        const int32_t vec_iters = (int32_t)(len >> 5);
+        const int all_dense = (hf_p[0] && hf_p[1] && hf_p[2] && in_hf0[0] && in_hf0[1] && in_hf0[2]);
+        if (all_dense) {
+            idwt_hv_rct_out_16bit_loop_avx512(lf_p,
+                                              hf_p,
+                                              in_hf0,
+                                              in_hf1,
+                                              in_out0,
+                                              out2,
+                                              img_odd,
+                                              img_even,
+                                              prev_vec,
+                                              vec_iters,
+                                              8,
+                                              10,
+                                              round_v,
+                                              max_v,
+                                              0,
+                                              8,
+                                              10,
+                                              0,
+                                              1,
+                                              1);
+        }
+        else {
+            idwt_hv_rct_out_16bit_loop_avx512(lf_p,
+                                              hf_p,
+                                              in_hf0,
+                                              in_hf1,
+                                              in_out0,
+                                              out2,
+                                              img_odd,
+                                              img_even,
+                                              prev_vec,
+                                              vec_iters,
+                                              8,
+                                              10,
+                                              round_v,
+                                              max_v,
+                                              0,
+                                              8,
+                                              10,
+                                              0,
+                                              1,
+                                              0);
+        }
+        return;
+    }
+
+    idwt_hv_rct_out_16bit_cold_avx512(lf_p,
+                                      hf_p,
+                                      in_hf0,
+                                      in_hf1,
+                                      in_out0,
+                                      out2,
+                                      img_odd,
+                                      img_even,
+                                      prev_even,
+                                      prev_vec,
+                                      len,
+                                      shift,
+                                      dzeta,
+                                      round,
+                                      m,
+                                      msb_shift,
+                                      round_v,
+                                      max_v);
 }

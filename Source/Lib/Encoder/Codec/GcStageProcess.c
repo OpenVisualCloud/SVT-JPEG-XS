@@ -87,6 +87,13 @@ void gc_precinct_sigflags_max_c(uint8_t* significance_data_max_ptr, uint8_t* gcl
     }
 }
 
+void gc_precinct_stage_scalar_sigflags_c(uint8_t* gcli_data_ptr, uint8_t* significance_data_max_ptr,
+                                         uint16_t* coeff_data_ptr_16bit, uint32_t width) {
+    gc_precinct_stage_scalar_c(gcli_data_ptr, coeff_data_ptr_16bit, GROUP_SIZE, width);
+    gc_precinct_sigflags_max_c(
+        significance_data_max_ptr, gcli_data_ptr, SIGNIFICANCE_GROUP_SIZE, (width + GROUP_SIZE - 1) / GROUP_SIZE);
+}
+
 void precinct_component_calculate_dwt_V0(struct PictureControlSet* pcs_ptr, precinct_enc_t* precinct, uint32_t comp_id,
                                          struct precinct_calc_dwt_buff_tmp* buffers_tmp_dwt, const void* plane_buffer_in,
                                          const int32_t* rct_line) {
@@ -970,16 +977,25 @@ void precinct_calculate_data(struct PictureControlSet* pcs_ptr, precinct_enc_t* 
                 const uint32_t width = precinct->p_info->b_info[c][b].width;
                 const uint32_t gcli_width = precinct->p_info->b_info[c][b].gcli_width;
                 for (uint32_t line_idx = 0; line_idx < height_lines; ++line_idx) {
-                    gc_precinct_stage_scalar(band->lines_common[line_idx].gcli_data_ptr,
-                                             band->lines_common[line_idx].coeff_data_ptr_16bit,
-                                             pi->coeff_group_size,
-                                             width);
-                    if (pcs_ptr->enc_common->coding_significance) {
-                        //Precalculate Data Size
-                        gc_precinct_sigflags_max(band->lines_common[line_idx].significance_data_max_ptr,
-                                                 band->lines_common[line_idx].gcli_data_ptr,
-                                                 pi->significance_group_size,
-                                                 gcli_width);
+                    if (pcs_ptr->enc_common->coding_significance &&
+                        gc_precinct_stage_scalar_sigflags != gc_precinct_stage_scalar_sigflags_c) {
+                        gc_precinct_stage_scalar_sigflags(band->lines_common[line_idx].gcli_data_ptr,
+                                                          band->lines_common[line_idx].significance_data_max_ptr,
+                                                          band->lines_common[line_idx].coeff_data_ptr_16bit,
+                                                          width);
+                    }
+                    else {
+                        gc_precinct_stage_scalar(band->lines_common[line_idx].gcli_data_ptr,
+                                                 band->lines_common[line_idx].coeff_data_ptr_16bit,
+                                                 pi->coeff_group_size,
+                                                 width);
+                        if (pcs_ptr->enc_common->coding_significance) {
+                            //Precalculate Data Size
+                            gc_precinct_sigflags_max(band->lines_common[line_idx].significance_data_max_ptr,
+                                                     band->lines_common[line_idx].gcli_data_ptr,
+                                                     pi->significance_group_size,
+                                                     gcli_width);
+                        }
                     }
                 }
             }
@@ -997,13 +1013,31 @@ void precinct_calculate_data(struct PictureControlSet* pcs_ptr, precinct_enc_t* 
             (pi->components[2].decom_v == 2) && (rct_plane_height >= 7) && (rct_line_idx < 4 * ((rct_plane_height - 3) / 4)) &&
             (transform_vertical_loop_lf_hf_hf_line_x_rct_y_8bit != transform_vertical_loop_lf_hf_hf_line_x_rct_y_8bit_c) &&
             (transform_vertical_loop_lf_hf_hf_line_x_rct_diff_8bit != transform_vertical_loop_lf_hf_hf_line_x_rct_diff_8bit_c);
+        const uint8_t can_fuse_v2_rct16 = (enc_common->hdr_Cpih == 1) && (enc_common->cpu_profile == CPU_PROFILE_LOW_LATENCY) &&
+            !need_precalc && (enc_common->picture_header_dynamic.hdr_Tnlt == 0) &&
+            !enc_common->picture_header_dynamic.hdr_input_msb_aligned && (enc_common->bit_depth > 8) &&
+            (enc_common->bit_depth <= 12) && (pi->comps_num >= 3) && (pi->components[0].decom_v == 2) &&
+            (pi->components[1].decom_v == 2) && (pi->components[2].decom_v == 2) && (rct_plane_height >= 7) &&
+            (rct_line_idx < 4 * ((rct_plane_height - 3) / 4)) &&
+            (transform_vertical_loop_lf_hf_hf_line_x_rct_y_16bit != transform_vertical_loop_lf_hf_hf_line_x_rct_y_16bit_c) &&
+            (transform_vertical_loop_lf_hf_hf_line_x_rct_diff_16bit != transform_vertical_loop_lf_hf_hf_line_x_rct_diff_16bit_c);
         const uint8_t* rct_raw[3][5];
+        const uint16_t* rct_raw16[3][5];
         if (can_fuse_v2_rct8) {
             for (uint32_t rc = 0; rc < 3; ++rc) {
                 const uint8_t* base = (const uint8_t*)pcs_ptr->enc_input.image.data_yuv[rc];
                 const size_t stride = (size_t)pcs_ptr->enc_input.image.stride[rc];
                 for (uint32_t k = 0; k < 5; ++k) {
                     rct_raw[rc][k] = base + (size_t)(rct_line_idx + 2 + k) * stride;
+                }
+            }
+        }
+        else if (can_fuse_v2_rct16) {
+            for (uint32_t rc = 0; rc < 3; ++rc) {
+                const uint16_t* base = (const uint16_t*)pcs_ptr->enc_input.image.data_yuv[rc];
+                const size_t stride = (size_t)pcs_ptr->enc_input.image.stride[rc];
+                for (uint32_t k = 0; k < 5; ++k) {
+                    rct_raw16[rc][k] = base + (size_t)(rct_line_idx + 2 + k) * stride;
                 }
             }
         }
@@ -1040,6 +1074,34 @@ void precinct_calculate_data(struct PictureControlSet* pcs_ptr, precinct_enc_t* 
                                                     buffers_dwt_tmp->V2.buffer_next,
                                                     buffers_dwt_per_component->V2[c].buffer_on_place,
                                                     buffers_dwt_tmp->buffer_tmp);
+                int32_t* tmp = buffers_dwt_per_component->V2[c].buffer_prev;
+                buffers_dwt_per_component->V2[c].buffer_prev = buffers_dwt_tmp->V2.buffer_next;
+                buffers_dwt_tmp->V2.buffer_next = tmp;
+            }
+            else if (can_fuse_v2_rct16 && c < 3) {
+                const uint8_t shift_in = (uint8_t)(enc_common->picture_header_dynamic.hdr_Bw - enc_common->bit_depth);
+                const int32_t offset_in = 1 << (enc_common->picture_header_dynamic.hdr_Bw - 1);
+                transform_V0_ptr_t transform_V0_Hn_sub_1 = transform_V0_get_function_ptr(pi->components[c].decom_h - 1);
+                transform_V2_Hx_precinct_input_rct16(&(pi->components[c]),
+                                                     &(enc_common->pi_enc.components[c]),
+                                                     transform_V0_Hn_sub_1,
+                                                     pi->components[c].decom_h,
+                                                     rct_line_idx,
+                                                     pi->components[c].width,
+                                                     rct_plane_height,
+                                                     c,
+                                                     rct_raw16[0],
+                                                     rct_raw16[1],
+                                                     rct_raw16[2],
+                                                     shift_in,
+                                                     offset_in,
+                                                     (uint8_t)enc_common->bit_depth,
+                                                     (uint16_t*)precinct->coeff_buff_ptr_16bit[c],
+                                                     enc_common->picture_header_dynamic.hdr_Fq,
+                                                     buffers_dwt_per_component->V2[c].buffer_prev,
+                                                     buffers_dwt_tmp->V2.buffer_next,
+                                                     buffers_dwt_per_component->V2[c].buffer_on_place,
+                                                     buffers_dwt_tmp->buffer_tmp);
                 int32_t* tmp = buffers_dwt_per_component->V2[c].buffer_prev;
                 buffers_dwt_per_component->V2[c].buffer_prev = buffers_dwt_tmp->V2.buffer_next;
                 buffers_dwt_tmp->V2.buffer_next = tmp;
@@ -1116,16 +1178,25 @@ void precinct_calculate_data(struct PictureControlSet* pcs_ptr, precinct_enc_t* 
                 const uint32_t width = precinct->p_info->b_info[c][b].width;
                 const uint32_t gcli_width = precinct->p_info->b_info[c][b].gcli_width;
                 for (uint32_t line_idx = 0; line_idx < height_lines; ++line_idx) {
-                    gc_precinct_stage_scalar(band->lines_common[line_idx].gcli_data_ptr,
-                                             band->lines_common[line_idx].coeff_data_ptr_16bit,
-                                             pi->coeff_group_size,
-                                             width);
-                    if (pcs_ptr->enc_common->coding_significance) {
-                        //Precalculate Data Size
-                        gc_precinct_sigflags_max(band->lines_common[line_idx].significance_data_max_ptr,
-                                                 band->lines_common[line_idx].gcli_data_ptr,
-                                                 pi->significance_group_size,
-                                                 gcli_width);
+                    if (pcs_ptr->enc_common->coding_significance &&
+                        gc_precinct_stage_scalar_sigflags != gc_precinct_stage_scalar_sigflags_c) {
+                        gc_precinct_stage_scalar_sigflags(band->lines_common[line_idx].gcli_data_ptr,
+                                                          band->lines_common[line_idx].significance_data_max_ptr,
+                                                          band->lines_common[line_idx].coeff_data_ptr_16bit,
+                                                          width);
+                    }
+                    else {
+                        gc_precinct_stage_scalar(band->lines_common[line_idx].gcli_data_ptr,
+                                                 band->lines_common[line_idx].coeff_data_ptr_16bit,
+                                                 pi->coeff_group_size,
+                                                 width);
+                        if (pcs_ptr->enc_common->coding_significance) {
+                            //Precalculate Data Size
+                            gc_precinct_sigflags_max(band->lines_common[line_idx].significance_data_max_ptr,
+                                                     band->lines_common[line_idx].gcli_data_ptr,
+                                                     pi->significance_group_size,
+                                                     gcli_width);
+                        }
                     }
                 }
             }

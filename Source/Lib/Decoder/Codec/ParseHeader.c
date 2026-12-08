@@ -563,6 +563,14 @@ SvtJxsErrorType_t get_header(bitstream_reader_t* bitstream, picture_header_const
             // Revert bitstream to Slice marker
             bitstream->offset -= 2;
 
+            if (picture_header_const->marker_exist_CAP == 0 || picture_header_const->marker_exist_PIH == 0 ||
+                picture_header_const->marker_exist_CDT == 0 || picture_header_const->marker_exist_WGT == 0) {
+                if (verbose >= VERBOSE_ERRORS) {
+                    SVT_ERROR("Mandatory markers not found!\n");
+                }
+                return SvtJxsErrorDecoderInvalidBitstream;
+            }
+
             if (picture_header_dynamic->hdr_Fq == 0) {
                 //lossless coding
                 for (int32_t c = 1; c < picture_header_const->hdr_comps_num; c++) {
@@ -570,14 +578,10 @@ SvtJxsErrorType_t get_header(bitstream_reader_t* bitstream, picture_header_const
                         return SvtJxsErrorDecoderInvalidBitstream;
                     }
                 }
-            }
-
-            if (picture_header_const->marker_exist_CAP == 0 || picture_header_const->marker_exist_PIH == 0 ||
-                picture_header_const->marker_exist_CDT == 0 || picture_header_const->marker_exist_WGT == 0) {
-                if (verbose >= VERBOSE_ERRORS) {
-                    SVT_ERROR("Mandatory markers not found!\n");
+                if (picture_header_dynamic->hdr_Bw < picture_header_const->hdr_bit_depth[0] ||
+                    picture_header_dynamic->hdr_Bw > 20) {
+                    return SvtJxsErrorDecoderInvalidBitstream;
                 }
-                return SvtJxsErrorDecoderInvalidBitstream;
             }
 
             if (picture_header_const->hdr_Cpih) {

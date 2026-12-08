@@ -12,6 +12,7 @@
 #include "Mct.h"
 #include "SvtLog.h"
 
+#include "Idwt.h"
 #include "NltDec.h"
 #include "V210.h"
 #include "common_dsp_rtcd.h"
@@ -559,15 +560,14 @@ void decoder_get_precinct_bands_pointers(const pi_t* pi, svt_jpeg_xs_decoder_ins
 
 static INLINE uint64_t decoder_get_precinct_nz_mask(const svt_jpeg_xs_decoder_instance_t* ctx, uint32_t c,
                                                     uint32_t precinct_line_idx) {
-    /* Fused V2 RCT reads tmp HF ring buffers unconditionally; disable zero-skip in RCT mode. */
-    if (ctx->dec_common->joint_output_lines && !ctx->dec_common->output_v210) {
-        return ~(uint64_t)0;
-    }
     return ctx->precinct_band_nz_mask[(size_t)precinct_line_idx * MAX_COMPONENTS_NUM + c];
 }
 
 void transform_precinct_initialize(const pi_t* pi, svt_jpeg_xs_decoder_instance_t* ctx, uint32_t c, uint32_t precinct_line_idx,
                                    int32_t* precinct_components_tmp_buffer, int32_t* precinct_idwt_tmp_buffer, uint8_t shift) {
+    if (pi->components[c].decom_v == 0 || precinct_line_idx == 0) {
+        return;
+    }
     int16_t* buff_in_prev_2[MAX_BANDS_PER_COMPONENT_NUM] = {0};
     int16_t* buff_in_prev_1[MAX_BANDS_PER_COMPONENT_NUM] = {0};
     uint64_t nz_prev_2 = ~(uint64_t)0;
@@ -642,7 +642,7 @@ static void transform_precinct_idwt(const pi_t* pi, svt_jpeg_xs_decoder_instance
     decoder_get_precinct_bands_pointers(pi, ctx, buff_in, c, precinct_line_idx);
     const uint64_t nz_cur = decoder_get_precinct_nz_mask(ctx, c, precinct_line_idx);
     uint64_t nz_prev = ~(uint64_t)0;
-    if (precinct_line_idx > 0) {
+    if (pi->components[c].decom_v > 0 && precinct_line_idx > 0) {
         decoder_get_precinct_bands_pointers(pi, ctx, buff_in_prev, c, precinct_line_idx - 1);
         nz_prev = decoder_get_precinct_nz_mask(ctx, c, precinct_line_idx - 1);
     }
@@ -799,12 +799,16 @@ static void transform_precinct_all(const pi_t* pi, svt_jpeg_xs_decoder_instance_
             int16_t* buff_in[3][MAX_BANDS_PER_COMPONENT_NUM];
             int16_t* buff_in_prev[3][MAX_BANDS_PER_COMPONENT_NUM];
             int32_t* buffer_out[3][8];
+            uint64_t nz_cur[3];
+            uint64_t nz_prev[3];
             for (c = 0; c < 3; c++) {
                 for (uint32_t k = 0; k < 8; k++) {
                     buffer_out[c][k] = precinct_components_tmp_buffer[c] + ((4 * precinct_line_idx + k) % 8) * width;
                 }
                 decoder_get_precinct_bands_pointers(pi, ctx, buff_in[c], c, precinct_line_idx);
                 decoder_get_precinct_bands_pointers(pi, ctx, buff_in_prev[c], c, precinct_line_idx - 1);
+                nz_cur[c] = decoder_get_precinct_nz_mask(ctx, c, precinct_line_idx);
+                nz_prev[c] = decoder_get_precinct_nz_mask(ctx, c, precinct_line_idx - 1);
             }
             const idwt_rct_output_cfg_t out_cfg = {
                 .out_buf = {out->data_yuv[0], out->data_yuv[1], out->data_yuv[2]},
@@ -814,15 +818,104 @@ static void transform_precinct_all(const pi_t* pi, svt_jpeg_xs_decoder_instance_
                 .bit_depth = ctx->dec_common->picture_header_const.hdr_bit_depth[0],
                 .msb_aligned = ctx->dec_common->output_bit_depth_msb_aligned,
             };
-            new_transform_component_line_rct_output_V2(&pi->components[0],
-                                                       buff_in,
-                                                       buff_in_prev,
-                                                       buffer_out,
-                                                       precinct_line_idx,
-                                                       precinct_idwt_tmp_buffer,
-                                                       pi->precincts_line_num,
-                                                       shift,
-                                                       &out_cfg);
+            new_transform_component_line_rct_output_V2_masked(&pi->components[0],
+                                                              buff_in,
+                                                              buff_in_prev,
+                                                              buffer_out,
+                                                              precinct_line_idx,
+                                                              precinct_idwt_tmp_buffer,
+                                                              pi->precincts_line_num,
+                                                              shift,
+                                                              &out_cfg,
+                                                              nz_cur,
+                                                              nz_prev);
+        }
+        else if (ctx->dec_common->output_v210 && ctx->picture_header_dynamic.hdr_Tnlt == 0 &&
+                 pi->components[0].decom_v == 2 && pi->components[0].width >= 4 && pi->components[0].decom_h >= 2 &&
+                 pi->components[1].decom_h >= 2 && pi->components[2].decom_h >= 2 && precinct_line_idx > 0 &&
+                 precinct_line_idx < pi->precincts_line_num - 1 &&
+                 idwt_vertical_line_output_16bit != idwt_vertical_line_output_16bit_c) {
+            int16_t* buff_in[3][MAX_BANDS_PER_COMPONENT_NUM];
+            int16_t* buff_in_prev[3][MAX_BANDS_PER_COMPONENT_NUM];
+            int32_t* buffer_out[3][8];
+            uint64_t nz_cur[3];
+            uint64_t nz_prev[3];
+            for (c = 0; c < 3; c++) {
+                const uint32_t comp_w = pi->components[c].width;
+                for (uint32_t k = 0; k < 8; k++) {
+                    buffer_out[c][k] = precinct_components_tmp_buffer[c] + ((4 * precinct_line_idx + k) % 8) * comp_w;
+                }
+                decoder_get_precinct_bands_pointers(pi, ctx, buff_in[c], c, precinct_line_idx);
+                decoder_get_precinct_bands_pointers(pi, ctx, buff_in_prev[c], c, precinct_line_idx - 1);
+                nz_cur[c] = decoder_get_precinct_nz_mask(ctx, c, precinct_line_idx);
+                nz_prev[c] = decoder_get_precinct_nz_mask(ctx, c, precinct_line_idx - 1);
+            }
+            const idwt_v210_output_cfg_t out_cfg = {
+                .out_buf = out->data_yuv[0],
+                .row_bytes = (size_t)out->stride[0] * sizeof(uint32_t),
+                .first_line = precinct_line_idx * pi->components[0].precinct_height - 3,
+                .bw = ctx->picture_header_dynamic.hdr_Bw,
+            };
+            new_transform_component_line_v210_output_V2_masked(pi->components,
+                                                               buff_in,
+                                                               buff_in_prev,
+                                                               buffer_out,
+                                                               precinct_line_idx,
+                                                               precinct_idwt_tmp_buffer,
+                                                               pi->precincts_line_num,
+                                                               shift,
+                                                               &out_cfg,
+                                                               (uint16_t*)rct_tmp_buffer,
+                                                               nz_cur,
+                                                               nz_prev);
+            return; //V210 streams have no 4th component
+        }
+        else if (ctx->dec_common->output_v210 && ctx->picture_header_dynamic.hdr_Tnlt == 0 &&
+                 pi->components[0].decom_v == 1 && precinct_line_idx > 0 && precinct_line_idx < pi->precincts_line_num - 1 &&
+                 idwt_vertical_line_output_16bit != idwt_vertical_line_output_16bit_c) {
+            const uint32_t width = pi->components[0].width;
+            const uint32_t chroma_w = width / 2;
+            uint16_t* const tmp_u16 = (uint16_t*)rct_tmp_buffer;
+            uint16_t* const dst[3] = {tmp_u16, tmp_u16 + 2 * width, tmp_u16 + 3 * width};
+            for (c = 0; c < 3; c++) {
+                const uint32_t comp_w = pi->components[c].width;
+                transform_lines_t out_lines;
+                int16_t* buff_in[MAX_BANDS_PER_COMPONENT_NUM];
+                int16_t* buff_in_prev[MAX_BANDS_PER_COMPONENT_NUM] = {0};
+                out_lines.buffer_out[0] = precinct_components_tmp_buffer[c] + ((2 * precinct_line_idx + 0) % 4) * comp_w;
+                out_lines.buffer_out[1] = precinct_components_tmp_buffer[c] + ((2 * precinct_line_idx + 1) % 4) * comp_w;
+                out_lines.buffer_out[2] = precinct_components_tmp_buffer[c] + ((2 * precinct_line_idx + 2) % 4) * comp_w;
+                out_lines.buffer_out[3] = precinct_components_tmp_buffer[c] + ((2 * precinct_line_idx + 3) % 4) * comp_w;
+                decoder_get_precinct_bands_pointers(pi, ctx, buff_in, c, precinct_line_idx);
+                const idwt_output_cfg_t out_cfg = {
+                    .out_buf = dst[c],
+                    .stride = comp_w,
+                    .first_line = 0,
+                    .bw = ctx->picture_header_dynamic.hdr_Bw,
+                    .bit_depth = 10,
+                    .msb_aligned = 0,
+                };
+                const uint64_t nz_cur = decoder_get_precinct_nz_mask(ctx, c, precinct_line_idx);
+                const uint64_t nz_prev = decoder_get_precinct_nz_mask(ctx, c, precinct_line_idx - 1);
+                new_transform_component_line_output_masked(&pi->components[c],
+                                                           buff_in,
+                                                           buff_in_prev,
+                                                           &out_lines,
+                                                           precinct_line_idx,
+                                                           precinct_idwt_tmp_buffer[c],
+                                                           pi->precincts_line_num,
+                                                           shift,
+                                                           &out_cfg,
+                                                           nz_cur,
+                                                           nz_prev);
+            }
+            const uint32_t first_line = precinct_line_idx * pi->components[0].precinct_height - 1;
+            const size_t row_bytes = (size_t)out->stride[0] * sizeof(uint32_t);
+            uint8_t* const row_odd = (uint8_t*)out->data_yuv[0] + (size_t)first_line * row_bytes;
+            uint8_t* const row_even = row_odd + row_bytes;
+            convert_planar_to_packed_v210(dst[0], dst[1], dst[2], row_odd, width);
+            convert_planar_to_packed_v210(dst[0] + width, dst[1] + chroma_w, dst[2] + chroma_w, row_even, width);
+            return; //V210 streams have no 4th component
         }
         else {
             transform_lines_t out_lines[3];
@@ -1047,9 +1140,14 @@ SvtJxsErrorType_t svt_jpeg_xs_decode_slice(svt_jpeg_xs_decoder_instance_t* ctx, 
             }
 
             /* Skip the separate dequant + inv_sign pass when unpack_precinct() already ran the
-             * fused deadzone kernel. Keep this predicate strictly in sync with fuse_dq in Packing.c. */
-            if (!(picture_header_dynamic->hdr_Fs == 0 && picture_header_dynamic->hdr_Qpih == QUANT_TYPE_DEADZONE &&
-                  unpack_data_dequant_inv_sign != NULL)) {
+             * fused deadzone kernel (inline or separate-sign). Keep strictly in sync with Packing.c. */
+            const int fused_data_dq = (picture_header_dynamic->hdr_Fs == 0 &&
+                                       picture_header_dynamic->hdr_Qpih == QUANT_TYPE_DEADZONE &&
+                                       unpack_data_dequant_inv_sign != NULL);
+            const int fused_sign_dq = (picture_header_dynamic->hdr_Fs != 0 &&
+                                       picture_header_dynamic->hdr_Qpih == QUANT_TYPE_DEADZONE &&
+                                       unpack_sign_dequant_inv_sign != NULL);
+            if (!fused_data_dq && !fused_sign_dq) {
                 inv_precinct_calculate_data(precinct, pi, picture_header_dynamic->hdr_Qpih);
             }
             for (uint32_t c = 0; c < pi->comps_num; c++) {

@@ -125,6 +125,8 @@ void gc_precinct_stage_scalar_loop_c(uint32_t line_groups_num, uint16_t* coeff_d
 
 void gc_precinct_sigflags_max_c(uint8_t* significance_data_max_ptr, uint8_t* gcli_data_ptr, uint32_t group_sign_size,
                                 uint32_t gcli_width);
+void gc_precinct_stage_scalar_sigflags_c(uint8_t* gcli_data_ptr, uint8_t* significance_data_max_ptr,
+                                         uint16_t* coeff_data_ptr_16bit, uint32_t width);
 
 void convert_packed_to_planar_rgb_8bit_c(const void* in_rgb, void* out_comp1, void* out_comp2, void* out_comp3,
                                          uint32_t line_width);

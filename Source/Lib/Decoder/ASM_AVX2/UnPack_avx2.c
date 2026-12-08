@@ -339,7 +339,7 @@ SvtJxsErrorType_t unpack_data_dequant_inv_sign_avx2_bmi2(bitstream_reader_t* bit
             }
         }
         else {
-            const uint16_t gtli_move = (uint16_t)((gtli <= TRUNCATION_MAX) ? (1u << (gtli - 1)) : 0u);
+            const uint16_t gtli_move = (uint16_t)((gtli > 0 && gtli <= TRUNCATION_MAX) ? (1u << (gtli - 1)) : 0u);
             const __m256i gtli_move_vec = _mm256_set1_epi16((short)gtli_move);
             const __m256i zero = _mm256_setzero_si256();
             uint32_t i = 0;
@@ -374,16 +374,25 @@ TARGET_GFNI_BMI2 UNPACK_BMI2_INLINE __m256i unpack_gfni_transpose4_avx2(__m256i 
     const __m256i shuf_hi = _mm256_broadcastsi128_si256(_mm_setr_epi8(3, 3, 2, 2, 1, 1, 0, 0, 11, 11, 10, 10, 9, 9, 8, 8));
     const __m256i shuf_lo = _mm256_broadcastsi128_si256(_mm_setr_epi8(7, 7, 6, 6, 5, 5, 4, 4, 15, 15, 14, 14, 13, 13, 12, 12));
     const __m256i mask_00F0 = _mm256_set1_epi16(0x00F0);
-    const __m256i mask_F000 = _mm256_set1_epi16((short)0xF000);
-    const __m256i mask_000F = _mm256_set1_epi16(0x000F);
     const __m256i mask_0F00 = _mm256_set1_epi16(0x0F00);
     const __m256i unpack_unit = _mm256_set1_epi64x((long long)0x0110022004400880ULL);
 
     const __m256i h = _mm256_shuffle_epi8(all, shuf_hi);
     const __m256i l = _mm256_shuffle_epi8(all, shuf_lo);
-    const __m256i hi_m = _mm256_or_si256(_mm256_and_si256(h, mask_00F0), _mm256_and_si256(_mm256_slli_epi16(h, 4), mask_F000));
-    const __m256i lo_m = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(l, 4), mask_000F), _mm256_and_si256(l, mask_0F00));
+    const __m256i hi_m = _mm256_or_si256(_mm256_and_si256(h, mask_00F0), _mm256_slli_epi16(_mm256_and_si256(h, mask_0F00), 4));
+    const __m256i lo_m = _mm256_or_si256(_mm256_srli_epi16(_mm256_and_si256(l, mask_00F0), 4), _mm256_and_si256(l, mask_0F00));
     return _mm256_gf2p8affine_epi64_epi8(unpack_unit, _mm256_or_si256(hi_m, lo_m), 0);
+}
+
+static INLINE void unpack_zero_groups_avx2(uint16_t* dst, uint32_t n_groups, __m256i zero) {
+    uint32_t k = 0;
+    for (; k + 4u <= n_groups; k += 4u) {
+        _mm256_storeu_si256((__m256i*)(dst + (size_t)k * GROUP_SIZE), zero);
+    }
+    const uint64_t z = 0;
+    for (; k < n_groups; k++) {
+        memcpy(dst + (size_t)k * GROUP_SIZE, &z, sizeof(z));
+    }
 }
 
 static INLINE uint64_t unpack_load_aligned64(const uint8_t* base, uint32_t nib) {
@@ -413,8 +422,6 @@ TARGET_GFNI_BMI2_POPCNT UNPACK_BMI2_INLINE void unpack_n_groups_avx2_gfni_impl(u
     uint32_t nib = r->bits_used ? 1u : 0u;
     uint32_t group = 0;
 
-    memset(buf, 0, (size_t)n_groups * GROUP_SIZE * sizeof(uint16_t));
-
     const __m256i gtli_vec = _mm256_set1_epi8((char)gtli);
     const __m128i gtli_vec128 = _mm256_castsi256_si128(gtli_vec);
     const __m128i gtli4_shift = _mm_cvtsi32_si128(4 * gtli);
@@ -439,6 +446,8 @@ TARGET_GFNI_BMI2_POPCNT UNPACK_BMI2_INLINE void unpack_n_groups_avx2_gfni_impl(u
             for (uint32_t k = 0; k < rem; k++) {
                 const uint32_t g = gclis[group + k];
                 if (g <= gtli) {
+                    const uint64_t z = 0;
+                    memcpy(buf + (size_t)(group + k) * GROUP_SIZE, &z, sizeof(z));
                     continue;
                 }
                 const uint32_t size = g - gtli;
@@ -479,6 +488,7 @@ TARGET_GFNI_BMI2_POPCNT UNPACK_BMI2_INLINE void unpack_n_groups_avx2_gfni_impl(u
         uint32_t todo = (~(uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_subs_epu8(gcli_vec, gtli_vec), zero))) >>
                         shift_off;
         if (!todo) {
+            unpack_zero_groups_avx2(buf + (size_t)group * GROUP_SIZE, chunk, zero);
             group += chunk;
             continue;
         }
@@ -599,8 +609,9 @@ TARGET_GFNI_BMI2_POPCNT UNPACK_BMI2_INLINE void unpack_n_groups_avx2_gfni_impl(u
                 continue;
             }
 
-            /* Sparse chunk (<16 active groups or partial tail): GPR-only BMI2 PEXT, then
-             * L1D-hot 16-wide AVX2 dequant+inv_sign over the chunk when fuse_mode != 0. */
+            /* Sparse chunk (<16 active groups or partial tail): zero chunk inline, GPR-only BMI2 PEXT,
+             * then L1D-hot 16-wide AVX2 dequant+inv_sign over the chunk when fuse_mode != 0. */
+            unpack_zero_groups_avx2(dst, chunk, zero);
             while (todo) {
                 const uint32_t k = svt_first_set_bit(todo);
                 todo &= todo - 1u;
@@ -632,6 +643,7 @@ TARGET_GFNI_BMI2_POPCNT UNPACK_BMI2_INLINE void unpack_n_groups_avx2_gfni_impl(u
             group += chunk;
             continue;
         }
+        unpack_zero_groups_avx2(buf + (size_t)group * GROUP_SIZE, chunk, zero);
         while (todo) {
             const uint32_t k = svt_first_set_bit(todo);
             const uint32_t size = (uint32_t)gclis[group + k] - gtli;
@@ -681,6 +693,10 @@ tail:
                 continue;
             }
             memcpy(buf, &out, sizeof(out));
+        }
+        else {
+            const uint64_t z = 0;
+            memcpy(buf, &z, sizeof(z));
         }
         buf += GROUP_SIZE;
     }
@@ -749,8 +765,9 @@ SvtJxsErrorType_t unpack_data_dequant_inv_sign_avx2_gfni(bitstream_reader_t* bit
  *
  * Returns 1 if the k bits are more than *bits_left; the stream is not read and *bits_left is not
  * changed then. */
-TARGET_BMI2_POPCNT static INLINE int32_t unpack_sign_32_avx2_bmi2(const uint8_t* mem, uint32_t size, uint32_t* offset,
-                                                                  uint32_t* bits_used, uint16_t* buf, int32_t* bits_left) {
+TARGET_BMI2_POPCNT static SVT_ALWAYS_INLINE int32_t unpack_sign_32_avx2_bmi2_impl(
+    const uint8_t* mem, uint32_t size, uint32_t* offset, uint32_t* bits_used, uint16_t* buf, int32_t* bits_left,
+    __m256i gtli_move_vec, const int fuse_dq, const int has_gtli) {
     const __m256i zero = _mm256_setzero_si256();
     /* Reverses the eight bytes of each quadword */
     const __m256i reverse_bytes = _mm256_setr_epi8(
@@ -783,10 +800,25 @@ TARGET_BMI2_POPCNT static INLINE int32_t unpack_sign_32_avx2_bmi2(const uint8_t*
     const __m256i sign_bit = _mm256_set1_epi16((int16_t)BITSTREAM_MASK_SIGN);
     const __m256i signs_a = _mm256_mullo_epi16(_mm256_set1_epi16((int16_t)(signs >> 16)), to_sign_bit);
     const __m256i signs_b = _mm256_mullo_epi16(_mm256_set1_epi16((int16_t)(signs & 0xFFFF)), to_sign_bit);
-    a = _mm256_or_si256(a, _mm256_and_si256(signs_a, sign_bit));
-    b = _mm256_or_si256(b, _mm256_and_si256(signs_b, sign_bit));
-    _mm256_storeu_si256((__m256i*)buf, a);
-    _mm256_storeu_si256((__m256i*)(buf + 16), b);
+    const __m256i sa = _mm256_or_si256(a, _mm256_and_si256(signs_a, sign_bit));
+    const __m256i sb = _mm256_or_si256(b, _mm256_and_si256(signs_b, sign_bit));
+    if (fuse_dq) {
+        const __m256i sign_mask_neg = _mm256_set1_epi16((short)(~BITSTREAM_MASK_SIGN));
+        __m256i ma = _mm256_and_si256(a, sign_mask_neg);
+        __m256i mb = _mm256_and_si256(b, sign_mask_neg);
+        if (has_gtli) {
+            ma = _mm256_or_si256(ma, _mm256_andnot_si256(_mm256_cmpeq_epi16(ma, zero), gtli_move_vec));
+            mb = _mm256_or_si256(mb, _mm256_andnot_si256(_mm256_cmpeq_epi16(mb, zero), gtli_move_vec));
+        }
+        const __m256i sma = _mm256_srai_epi16(sa, 15);
+        const __m256i smb = _mm256_srai_epi16(sb, 15);
+        _mm256_storeu_si256((__m256i*)buf, _mm256_sub_epi16(_mm256_xor_si256(ma, sma), sma));
+        _mm256_storeu_si256((__m256i*)(buf + 16), _mm256_sub_epi16(_mm256_xor_si256(mb, smb), smb));
+    }
+    else {
+        _mm256_storeu_si256((__m256i*)buf, sa);
+        _mm256_storeu_si256((__m256i*)(buf + 16), sb);
+    }
     return 0;
 }
 
@@ -819,31 +851,29 @@ static INLINE void copy_coefficients_below_32(uint16_t* dst, const uint16_t* src
     }
 }
 
-/* Same result as unpack_sign_c, which reads one bit per non-zero coefficient: here thirty-two
- * coefficients take one load and one PDEP. A line that does not end on a multiple of thirty-two
- * finishes in a zero-padded copy; the zeros add no set bit to the mask, so they read nothing.
- *
- * On a corrupt stream (more signs than bits left in the precinct) both return the same error, but
- * this one stops at the step of thirty-two that runs out, so the signs set and the bits counted
- * before the error can differ. The caller drops the precinct on that error. */
-TARGET_BMI2_POPCNT SvtJxsErrorType_t unpack_sign_avx2_bmi2(bitstream_reader_t* bitstream, uint16_t* buf, uint32_t w,
-                                                           uint32_t group_size, uint8_t leftover_signs_num,
-                                                           int32_t* precinct_bits_left) {
+TARGET_BMI2_POPCNT static SVT_ALWAYS_INLINE SvtJxsErrorType_t unpack_sign_avx2_bmi2_impl(
+    bitstream_reader_t* bitstream, uint16_t* buf, uint32_t w, uint32_t group_size, uint8_t gtli, uint8_t leftover_signs_num,
+    int32_t* precinct_bits_left, const int fuse_dq, const int has_gtli) {
     UNUSED(group_size);
     assert(group_size == GROUP_SIZE);
     uint32_t offset = bitstream->offset;
     uint32_t bits_used = bitstream->bits_used;
     int32_t bits_left = *precinct_bits_left;
     int32_t short_of_bits = 0;
+    const __m256i gtli_move_vec =
+        (fuse_dq && has_gtli) ? _mm256_set1_epi16((short)((gtli > 0 && gtli <= TRUNCATION_MAX) ? (1u << (gtli - 1)) : 0u))
+                              : _mm256_setzero_si256();
 
     uint32_t i = 0;
     for (; i + 32 <= w && !short_of_bits; i += 32) {
-        short_of_bits = unpack_sign_32_avx2_bmi2(bitstream->mem, bitstream->size, &offset, &bits_used, buf + i, &bits_left);
+        short_of_bits = unpack_sign_32_avx2_bmi2_impl(
+            bitstream->mem, bitstream->size, &offset, &bits_used, buf + i, &bits_left, gtli_move_vec, fuse_dq, has_gtli);
     }
     if (i < w && !short_of_bits) {
         uint16_t tail[32] = {0};
         copy_coefficients_below_32(tail, buf + i, w - i);
-        short_of_bits = unpack_sign_32_avx2_bmi2(bitstream->mem, bitstream->size, &offset, &bits_used, tail, &bits_left);
+        short_of_bits = unpack_sign_32_avx2_bmi2_impl(
+            bitstream->mem, bitstream->size, &offset, &bits_used, tail, &bits_left, gtli_move_vec, fuse_dq, has_gtli);
         if (!short_of_bits) {
             copy_coefficients_below_32(buf + i, tail, w - i);
         }
@@ -863,6 +893,29 @@ TARGET_BMI2_POPCNT SvtJxsErrorType_t unpack_sign_avx2_bmi2(bitstream_reader_t* b
         bitstream_reader_skip_bits(bitstream, leftover_signs_num);
     }
     return SvtJxsErrorNone;
+}
+
+/* Same result as unpack_sign_c, which reads one bit per non-zero coefficient: here thirty-two
+ * coefficients take one load and one PDEP. A line that does not end on a multiple of thirty-two
+ * finishes in a zero-padded copy; the zeros add no set bit to the mask, so they read nothing.
+ *
+ * On a corrupt stream (more signs than bits left in the precinct) both return the same error, but
+ * this one stops at the step of thirty-two that runs out, so the signs set and the bits counted
+ * before the error can differ. The caller drops the precinct on that error. */
+TARGET_BMI2_POPCNT SvtJxsErrorType_t unpack_sign_avx2_bmi2(bitstream_reader_t* bitstream, uint16_t* buf, uint32_t w,
+                                                           uint32_t group_size, uint8_t leftover_signs_num,
+                                                           int32_t* precinct_bits_left) {
+    return unpack_sign_avx2_bmi2_impl(bitstream, buf, w, group_size, 0, leftover_signs_num, precinct_bits_left, 0, 0);
+}
+
+TARGET_BMI2_POPCNT SvtJxsErrorType_t unpack_sign_dequant_inv_sign_avx2_bmi2(bitstream_reader_t* bitstream, uint16_t* buf,
+                                                                            uint32_t w, uint32_t group_size, uint8_t gtli,
+                                                                            uint8_t leftover_signs_num,
+                                                                            int32_t* precinct_bits_left) {
+    if (gtli) {
+        return unpack_sign_avx2_bmi2_impl(bitstream, buf, w, group_size, gtli, leftover_signs_num, precinct_bits_left, 1, 1);
+    }
+    return unpack_sign_avx2_bmi2_impl(bitstream, buf, w, group_size, 0, leftover_signs_num, precinct_bits_left, 1, 0);
 }
 
 /* A run of GCLI unary codes, as many as there are or as fit before byte_limit.

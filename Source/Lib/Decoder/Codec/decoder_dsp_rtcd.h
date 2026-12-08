@@ -58,6 +58,9 @@ RTCD_EXTERN SvtJxsErrorType_t (*unpack_data_dequant_inv_sign)(bitstream_reader_t
 /* The sign sub-packet of a line (Fs = 1): one bit for every non-zero coefficient, in coefficient order. */
 RTCD_EXTERN SvtJxsErrorType_t (*unpack_sign)(bitstream_reader_t* bitstream, uint16_t* buf, uint32_t w, uint32_t group_size,
                                              uint8_t leftover_signs_num, int32_t* precinct_bits_left);
+RTCD_EXTERN SvtJxsErrorType_t (*unpack_sign_dequant_inv_sign)(bitstream_reader_t* bitstream, uint16_t* buf, uint32_t w,
+                                                              uint32_t group_size, uint8_t gtli, uint8_t leftover_signs_num,
+                                                              int32_t* precinct_bits_left);
 RTCD_EXTERN void (*unpack_raw_gclis_bytes)(const uint8_t* mem, uint8_t* gclis, uint32_t bytes);
 RTCD_EXTERN void (*unpack_gclis_sig_scatter)(uint8_t* gclis, const uint8_t* significances, uint32_t group_num, uint32_t src_bytes,
                                              uint8_t gtli);
@@ -105,6 +108,11 @@ RTCD_EXTERN void (*idwt_horiz_lf32_hf16_vert_rct_output_8bit)(const int32_t* in_
                                                               const int32_t* in_out0[3], int32_t* out2[3], uint8_t* img_odd[3],
                                                               uint8_t* img_even[3], uint32_t len, uint8_t shift, uint32_t bw,
                                                               uint32_t depth);
+RTCD_EXTERN void (*idwt_horiz_lf32_hf16_vert_rct_output_16bit)(const int32_t* in_lf[3], const int16_t* in_hf[3],
+                                                               const int32_t* in_hf0[3], const int32_t* in_hf1[3],
+                                                               const int32_t* in_out0[3], int32_t* out2[3], uint16_t* img_odd[3],
+                                                               uint16_t* img_even[3], uint32_t len, uint8_t shift, uint32_t bw,
+                                                               uint32_t depth, uint8_t msb_aligned);
 #ifdef __cplusplus
 } // extern "C"
 #endif
