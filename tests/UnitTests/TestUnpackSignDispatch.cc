@@ -14,6 +14,7 @@
 #ifdef ARCH_X86_64
 #include "UnPack_avx2.h"
 #include "UnPack_avx512.h"
+#include "UnPack_idwt_avx512_apx.h"
 #endif
 
 #ifdef ARCH_X86_64
@@ -26,9 +27,17 @@ TEST(unpack_sign, dispatch) {
     const CPU_FLAGS avx512_kernel = CPU_FLAGS_AVX512F | CPU_FLAGS_AVX512BW | CPU_FLAGS_AVX512DQ | CPU_FLAGS_AVX512VL |
         CPU_FLAGS_BMI2 | CPU_FLAGS_POPCNT;
     const auto avx2_tier = (host & avx2_kernel) == avx2_kernel ? unpack_sign_avx2_bmi2 : unpack_sign_c;
-    const auto avx512_tier = (host & avx512_kernel) == avx512_kernel ? unpack_sign_avx512 : avx2_tier;
+#ifdef HAVE_APX_F
+    const auto avx512_sign = host_has_apxf() ? unpack_sign_avx512_apx : unpack_sign_avx512;
+    const auto avx512_sign_fused =
+        host_has_apxf() ? unpack_sign_dequant_inv_sign_avx512_apx : unpack_sign_dequant_inv_sign_avx512;
+#else
+    const auto avx512_sign = unpack_sign_avx512;
+    const auto avx512_sign_fused = unpack_sign_dequant_inv_sign_avx512;
+#endif
+    const auto avx512_tier = (host & avx512_kernel) == avx512_kernel ? avx512_sign : avx2_tier;
     const auto avx2_fused = (host & avx2_kernel) == avx2_kernel ? unpack_sign_dequant_inv_sign_avx2_bmi2 : nullptr;
-    const auto avx512_fused = (host & avx512_kernel) == avx512_kernel ? unpack_sign_dequant_inv_sign_avx512 : avx2_fused;
+    const auto avx512_fused = (host & avx512_kernel) == avx512_kernel ? avx512_sign_fused : avx2_fused;
 
     setup_decoder_rtcd_internal(CPU_FLAGS_C);
     EXPECT_EQ(unpack_sign, unpack_sign_c) << "C";
