@@ -1881,7 +1881,9 @@ static SVT_ALWAYS_INLINE SvtJxsErrorType_t rate_control_find_best_qr_fast_impl(
     return SvtJxsErrorNone;
 }
 
+#if defined(ARCH_X86_64) && defined(HAVE_APX_F) && (defined(__GNUC__) || defined(__clang__))
 __attribute__((noinline))
+#endif
 static SvtJxsErrorType_t rate_control_find_best_qr_fast(svt_jpeg_xs_encoder_common_t *enc_common, uint32_t budget_bytes,
                                                         precinct_enc_t *precinct, uint8_t *out_quantization,
                                                         uint8_t *out_refinement, uint32_t *out_data_bytes) {
