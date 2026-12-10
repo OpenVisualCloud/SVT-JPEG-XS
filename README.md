@@ -99,6 +99,7 @@ Supported OS versions:
 ### Architecture Support
 
 - SIMD kernels use C compiler intrinsics (x86-64 SSE4.1/AVX2/AVX-512 and AArch64 NEON); no external assembler (NASM/YASM) is required.
+- When the C compiler supports `-mapxf` (e.g. GCC 14+ / Clang with APX-F), CMake automatically builds portable APX-F RTCD clones of the hot AVX-512 encoder, decoder, and rate-control kernels (`SVT_JPEGXS_APX`). They are selected at runtime only when both the CPU (`CPUID` leaf 7 subleaf 1 `EDX[21]`) and OS (`XCR0[19]`) report APX-F support; non-APX CPUs execute the standard AVX-512 paths.
 - On a processor that is neither x86-64 nor AArch64, CMake prints a warning and builds the portable
   C implementations only.
 
