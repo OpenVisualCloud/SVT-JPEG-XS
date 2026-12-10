@@ -23,6 +23,7 @@
 #include "Quant_avx2.h"
 #include "Quant_avx512.h"
 #include "Pack_avx512.h"
+#include "Enc_Pack_avx512_apx.h"
 #include "Pack_avx2.h"
 #include "group_coding_sse4_1.h"
 #include "RateControl_avx2.h"
@@ -329,4 +330,54 @@ void setup_encoder_rtcd_internal(CPU_FLAGS flags) {
                     count_nonzero_coeffs_deadzone_c,
                     count_nonzero_coeffs_deadzone_avx2,
                     count_nonzero_coeffs_deadzone_avx512);
+#if defined(ARCH_X86_64) && defined(HAVE_APX_F)
+    svt_encoder_use_apx = 0;
+    if ((flags & CPU_FLAGS_AVX512F) && host_has_apxf()) {
+        svt_encoder_use_apx = 1;
+        if (pack_data_groups == pack_data_groups_avx512_gfni) pack_data_groups = pack_data_groups_avx512_gfni_apx;
+        else if (pack_data_groups == pack_data_groups_avx512) pack_data_groups = pack_data_groups_avx512_apx;
+        if (pack_data_groups_deadzone == pack_data_groups_deadzone_avx512_gfni) pack_data_groups_deadzone = pack_data_groups_deadzone_avx512_gfni_apx;
+        else if (pack_data_groups_deadzone == pack_data_groups_deadzone_avx512) pack_data_groups_deadzone = pack_data_groups_deadzone_avx512_apx;
+        if (pack_sign == pack_sign_avx512) pack_sign = pack_sign_avx512_apx;
+        if (image_shift == image_shift_avx512) image_shift = image_shift_avx512_apx;
+        if (dwt_horizontal_line == dwt_horizontal_line_avx512) dwt_horizontal_line = dwt_horizontal_line_avx512_apx;
+        if (dwt_horizontal_line_out16_both == dwt_horizontal_line_out16_both_avx512) dwt_horizontal_line_out16_both = dwt_horizontal_line_out16_both_avx512_apx;
+        if (dwt_horizontal_line_out16_hf == dwt_horizontal_line_out16_hf_avx512) dwt_horizontal_line_out16_hf = dwt_horizontal_line_out16_hf_avx512_apx;
+        if (transform_V1_Hx_precinct_recalc_HF_prev == transform_V1_Hx_precinct_recalc_HF_prev_avx512) transform_V1_Hx_precinct_recalc_HF_prev = transform_V1_Hx_precinct_recalc_HF_prev_avx512_apx;
+        if (transform_vertical_loop_hf_line_0 == transform_vertical_loop_hf_line_0_avx512) transform_vertical_loop_hf_line_0 = transform_vertical_loop_hf_line_0_avx512_apx;
+        if (transform_vertical_loop_lf_line_0 == transform_vertical_loop_lf_line_0_avx512) transform_vertical_loop_lf_line_0 = transform_vertical_loop_lf_line_0_avx512_apx;
+        if (transform_vertical_loop_lf_hf_line_0 == transform_vertical_loop_lf_hf_line_0_avx512) transform_vertical_loop_lf_hf_line_0 = transform_vertical_loop_lf_hf_line_0_avx512_apx;
+        if (transform_vertical_loop_lf_hf_line_x_prev == transform_vertical_loop_lf_hf_line_x_prev_avx512) transform_vertical_loop_lf_hf_line_x_prev = transform_vertical_loop_lf_hf_line_x_prev_avx512_apx;
+        if (transform_vertical_loop_lf_hf_hf_line_x == transform_vertical_loop_lf_hf_hf_line_x_avx512) transform_vertical_loop_lf_hf_hf_line_x = transform_vertical_loop_lf_hf_hf_line_x_avx512_apx;
+        if (transform_vertical_loop_lf_hf_hf_line_last_even == transform_vertical_loop_lf_hf_hf_line_last_even_avx512) transform_vertical_loop_lf_hf_hf_line_last_even = transform_vertical_loop_lf_hf_hf_line_last_even_avx512_apx;
+        if (gc_precinct_stage_scalar == gc_precinct_stage_scalar_avx512) gc_precinct_stage_scalar = gc_precinct_stage_scalar_avx512_apx;
+        if (linear_input_scaling_line_8bit == linear_input_scaling_line_8bit_avx512) linear_input_scaling_line_8bit = linear_input_scaling_line_8bit_avx512_apx;
+        if (linear_input_scaling_line_16bit == linear_input_scaling_line_16bit_avx512) linear_input_scaling_line_16bit = linear_input_scaling_line_16bit_avx512_apx;
+        if (linear_input_scaling_line_16bit_msb == linear_input_scaling_line_16bit_msb_avx512) linear_input_scaling_line_16bit_msb = linear_input_scaling_line_16bit_msb_avx512_apx;
+        if (pack_data_single_group == pack_data_single_group_avx512) pack_data_single_group = pack_data_single_group_avx512_apx;
+        if (pack_raw_gclis_bytes == pack_raw_gclis_bytes_avx512) pack_raw_gclis_bytes = pack_raw_gclis_bytes_avx512_apx;
+        if (gc_histogram_16 == gc_histogram_16_avx512) gc_histogram_16 = gc_histogram_16_avx512_apx;
+        if (gc_precinct_sigflags_max == gc_precinct_sigflags_max_avx512) gc_precinct_sigflags_max = gc_precinct_sigflags_max_avx512_apx;
+        if (gc_precinct_stage_scalar_sigflags == gc_precinct_stage_scalar_sigflags_avx512) gc_precinct_stage_scalar_sigflags = gc_precinct_stage_scalar_sigflags_avx512_apx;
+        if (rate_control_calc_vpred_cost_nosigf == rate_control_calc_vpred_cost_nosigf_avx512) rate_control_calc_vpred_cost_nosigf = rate_control_calc_vpred_cost_nosigf_avx512_apx;
+        if (rate_control_calc_vpred_cost_sigf_nosigf == rate_control_calc_vpred_cost_sigf_nosigf_avx512) rate_control_calc_vpred_cost_sigf_nosigf = rate_control_calc_vpred_cost_sigf_nosigf_avx512_apx;
+        if (convert_packed_to_planar_rgb_8bit == convert_packed_to_planar_rgb_8bit_avx512) convert_packed_to_planar_rgb_8bit = convert_packed_to_planar_rgb_8bit_avx512_apx;
+        if (convert_packed_to_planar_rgb_16bit == convert_packed_to_planar_rgb_16bit_avx512) convert_packed_to_planar_rgb_16bit = convert_packed_to_planar_rgb_16bit_avx512_apx;
+        if (forward_rct_line_rtcd == forward_rct_line_avx512) forward_rct_line_rtcd = forward_rct_line_avx512_apx;
+        if (linear_input_scaling_rct_8bit == linear_input_scaling_rct_8bit_avx512) linear_input_scaling_rct_8bit = linear_input_scaling_rct_8bit_avx512_apx;
+        if (transform_vertical_loop_lf_hf_hf_line_x_input_8bit == transform_vertical_loop_lf_hf_hf_line_x_input_8bit_avx512) transform_vertical_loop_lf_hf_hf_line_x_input_8bit = transform_vertical_loop_lf_hf_hf_line_x_input_8bit_avx512_apx;
+        if (transform_vertical_loop_lf_hf_hf_line_x_input_16bit == transform_vertical_loop_lf_hf_hf_line_x_input_16bit_avx512) transform_vertical_loop_lf_hf_hf_line_x_input_16bit = transform_vertical_loop_lf_hf_hf_line_x_input_16bit_avx512_apx;
+        if (transform_vertical_loop_lf_hf_hf_line_x_input_16bit_msb == transform_vertical_loop_lf_hf_hf_line_x_input_16bit_msb_avx512) transform_vertical_loop_lf_hf_hf_line_x_input_16bit_msb = transform_vertical_loop_lf_hf_hf_line_x_input_16bit_msb_avx512_apx;
+        if (transform_vertical_loop_lf_hf_hf_line_x_rct_y_8bit == transform_vertical_loop_lf_hf_hf_line_x_rct_y_8bit_avx512) transform_vertical_loop_lf_hf_hf_line_x_rct_y_8bit = transform_vertical_loop_lf_hf_hf_line_x_rct_y_8bit_avx512_apx;
+        if (transform_vertical_loop_lf_hf_hf_line_x_rct_diff_8bit == transform_vertical_loop_lf_hf_hf_line_x_rct_diff_8bit_avx512) transform_vertical_loop_lf_hf_hf_line_x_rct_diff_8bit = transform_vertical_loop_lf_hf_hf_line_x_rct_diff_8bit_avx512_apx;
+        if (transform_vertical_loop_lf_hf_hf_line_x_rct_y_16bit == transform_vertical_loop_lf_hf_hf_line_x_rct_y_16bit_avx512) transform_vertical_loop_lf_hf_hf_line_x_rct_y_16bit = transform_vertical_loop_lf_hf_hf_line_x_rct_y_16bit_avx512_apx;
+        if (transform_vertical_loop_lf_hf_hf_line_x_rct_diff_16bit == transform_vertical_loop_lf_hf_hf_line_x_rct_diff_16bit_avx512) transform_vertical_loop_lf_hf_hf_line_x_rct_diff_16bit = transform_vertical_loop_lf_hf_hf_line_x_rct_diff_16bit_avx512_apx;
+        if (gc_lossless_stats_gtli0 == gc_lossless_stats_gtli0_avx512) gc_lossless_stats_gtli0 = gc_lossless_stats_gtli0_avx512_apx;
+        if (rc_lut_derive == rc_lut_derive_avx512) rc_lut_derive = rc_lut_derive_avx512_apx;
+        if (pack_significance == pack_significance_avx512) pack_significance = pack_significance_avx512_apx;
+        if (pack_bitplane_count_significance == pack_bitplane_count_significance_avx512) pack_bitplane_count_significance = pack_bitplane_count_significance_avx512_apx;
+        if (pack_bitplane_count_no_significance == pack_bitplane_count_no_significance_avx512) pack_bitplane_count_no_significance = pack_bitplane_count_no_significance_avx512_apx;
+        if (count_nonzero_coeffs_deadzone == count_nonzero_coeffs_deadzone_avx512) count_nonzero_coeffs_deadzone = count_nonzero_coeffs_deadzone_avx512_apx;
+    }
+#endif
 }

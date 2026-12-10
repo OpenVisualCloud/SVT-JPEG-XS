@@ -1554,9 +1554,9 @@ static int eval_q_budget_fast(const svt_jpeg_xs_encoder_common_t *enc_common, co
  * 2) Priority-ordered incremental refinement walk from (best_q, 0), updating only the 1-2 packets
  *    touched by each refined band.
  * 3) Single final commit of winning (Q, R) state into precinct. */
-static SvtJxsErrorType_t rate_control_find_best_qr_fast(svt_jpeg_xs_encoder_common_t *enc_common, uint32_t budget_bytes,
-                                                        precinct_enc_t *precinct, uint8_t *out_quantization,
-                                                        uint8_t *out_refinement, uint32_t *out_data_bytes) {
+static SVT_ALWAYS_INLINE SvtJxsErrorType_t rate_control_find_best_qr_fast_impl(
+    svt_jpeg_xs_encoder_common_t *enc_common, uint32_t budget_bytes, precinct_enc_t *precinct, uint8_t *out_quantization,
+    uint8_t *out_refinement, uint32_t *out_data_bytes) {
     const pi_t *const pi = &enc_common->pi;
     const pi_enc_t *const pi_enc = &enc_common->pi_enc;
     const precinct_info_t *const p_info = precinct->p_info;
@@ -1880,6 +1880,24 @@ static SvtJxsErrorType_t rate_control_find_best_qr_fast(svt_jpeg_xs_encoder_comm
     assert(total_bytes <= budget_bytes);
     return SvtJxsErrorNone;
 }
+
+__attribute__((noinline))
+static SvtJxsErrorType_t rate_control_find_best_qr_fast(svt_jpeg_xs_encoder_common_t *enc_common, uint32_t budget_bytes,
+                                                        precinct_enc_t *precinct, uint8_t *out_quantization,
+                                                        uint8_t *out_refinement, uint32_t *out_data_bytes) {
+    return rate_control_find_best_qr_fast_impl(
+        enc_common, budget_bytes, precinct, out_quantization, out_refinement, out_data_bytes);
+}
+
+#if defined(ARCH_X86_64) && defined(HAVE_APX_F) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((noinline, target("apxf")))
+static SvtJxsErrorType_t rate_control_find_best_qr_fast_apx(svt_jpeg_xs_encoder_common_t *enc_common, uint32_t budget_bytes,
+                                                            precinct_enc_t *precinct, uint8_t *out_quantization,
+                                                            uint8_t *out_refinement, uint32_t *out_data_bytes) {
+    return rate_control_find_best_qr_fast_impl(
+        enc_common, budget_bytes, precinct, out_quantization, out_refinement, out_data_bytes);
+}
+#endif
 #endif /* LUT_GC_SERIAL_SUMMATION && LUT_SIGNIFICANE && LUT_SIGNIFICANE_SERIAL_SUMMATION */
 
 static SvtJxsErrorType_t rate_control_find_best_quantization_refinement_binary_search(
@@ -1888,6 +1906,12 @@ static SvtJxsErrorType_t rate_control_find_best_quantization_refinement_binary_s
     SignHandlingStrategy coding_signs_handling) {
 #if LUT_GC_SERIAL_SUMMATION && LUT_SIGNIFICANE && LUT_SIGNIFICANE_SERIAL_SUMMATION
     if (coding_vertical_prediction_mode == METHOD_PRED_DISABLE && coding_signs_handling == SIGN_HANDLING_STRATEGY_OFF) {
+#if defined(ARCH_X86_64) && defined(HAVE_APX_F) && (defined(__GNUC__) || defined(__clang__))
+        if (svt_encoder_use_apx) {
+            return rate_control_find_best_qr_fast_apx(
+                enc_common, budget_bytes, precinct, out_quantization, out_refinement, out_data_bytes);
+        }
+#endif
         return rate_control_find_best_qr_fast(
             enc_common, budget_bytes, precinct, out_quantization, out_refinement, out_data_bytes);
     }

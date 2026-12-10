@@ -10,6 +10,9 @@
 #ifdef ARCH_X86_64
 // for get_cpu_flags
 #include "cpuinfo.h"
+#if defined(HAVE_APX_F) && (defined(__GNUC__) || defined(__clang__))
+#include <cpuid.h>
+#endif
 #include "V210_avx2.h"
 #include "V210_avx512.h"
 #endif
@@ -56,12 +59,48 @@ int host_has_gfni(void) {
     cpuinfo_initialize();
     return cpuinfo_has_x86_gfni();
 }
+
+int host_has_apxf(void) {
+#if defined(HAVE_APX_F) && (defined(__GNUC__) || defined(__clang__))
+    static int cached = -1;
+    int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (v >= 0) {
+        return v;
+    }
+    int ok = 0;
+    if (__get_cpuid_max(0, NULL) >= 7) {
+        unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+        __cpuid_count(1, 0, eax, ebx, ecx, edx);
+        if ((ecx >> 27) & 1u) {
+            __cpuid_count(7, 0, eax, ebx, ecx, edx);
+            if (eax >= 1) {
+                __cpuid_count(7, 1, eax, ebx, ecx, edx);
+                if ((edx >> 21) & 1u) {
+                    uint32_t xlo = 0, xhi = 0;
+                    __asm__ volatile("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0));
+                    if ((xlo >> 19) & 1u) {
+                        ok = 1;
+                    }
+                }
+            }
+        }
+    }
+    __atomic_store_n(&cached, ok, __ATOMIC_RELAXED);
+    return ok;
+#else
+    return 0;
+#endif
+}
 #elif defined(ARCH_AARCH64)
 int host_has_avx512_vbmi2(void) {
     return 0;
 }
 
 int host_has_gfni(void) {
+    return 0;
+}
+
+int host_has_apxf(void) {
     return 0;
 }
 
@@ -76,6 +115,10 @@ int host_has_avx512_vbmi2(void) {
 }
 
 int host_has_gfni(void) {
+    return 0;
+}
+
+int host_has_apxf(void) {
     return 0;
 }
 
