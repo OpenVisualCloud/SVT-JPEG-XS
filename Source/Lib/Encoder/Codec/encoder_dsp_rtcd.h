@@ -31,6 +31,7 @@ extern "C" {
 #endif
 
 void setup_encoder_rtcd_internal(CPU_FLAGS flags);
+RTCD_EXTERN int svt_encoder_use_apx;
 
 RTCD_EXTERN void (*image_shift)(uint16_t* out_coeff_16bit, int32_t* in_coeff_32bit, uint32_t width, int32_t shift,
                                 int32_t offset);
