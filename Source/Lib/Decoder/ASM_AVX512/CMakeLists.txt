@@ -31,3 +31,8 @@ file(GLOB all_files
 
 
 add_library(DECODER_ASM_AVX512 OBJECT ${all_files})
+
+if(HAVE_APX_F)
+    add_library(DECODER_ASM_AVX512_APX OBJECT UnPack_avx512.c idwt-avx512.c)
+    target_compile_options(DECODER_ASM_AVX512_APX PRIVATE -mapxf -include ${CMAKE_CURRENT_SOURCE_DIR}/apx_rename_dec.h)
+endif()

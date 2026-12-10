@@ -33,3 +33,8 @@ file(GLOB all_files
     "*.c")
 
 add_library(ENCODER_ASM_AVX512 OBJECT ${all_files})
+
+if(HAVE_APX_F)
+    add_library(ENCODER_ASM_AVX512_APX OBJECT Enc_avx512.c Pack_avx512.c)
+    target_compile_options(ENCODER_ASM_AVX512_APX PRIVATE -mapxf -include ${CMAKE_CURRENT_SOURCE_DIR}/apx_rename_enc.h)
+endif()

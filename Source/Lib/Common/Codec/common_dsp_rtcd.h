@@ -34,6 +34,8 @@ CPU_FLAGS get_cpu_flags();
 int host_has_avx512_vbmi2(void);
 /* GFNI (Galois field instructions), likewise without a CPU_FLAGS bit. */
 int host_has_gfni(void);
+/* Intel APX-F (EGPRs/NDD/PPX), checked via CPUID 7.1 EDX[21] + XCR0[19]. */
+int host_has_apxf(void);
 void setup_common_rtcd_internal(CPU_FLAGS flags);
 uint32_t log2_32_c(uint32_t x);
 RTCD_EXTERN uint32_t (*svt_log2_32)(uint32_t x);

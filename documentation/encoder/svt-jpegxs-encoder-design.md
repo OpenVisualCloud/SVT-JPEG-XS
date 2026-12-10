@@ -347,6 +347,12 @@ is 8 bytes per group (`PACK_GROUP_MAX_BYTES`). Dedicated `pack_data_groups_deadz
 `AVX2_GFNI`, `AVX512`, `AVX512_GFNI`) fuse deadzone quantization directly into the group-packing pass so the separate
 precinct quantization loop is skipped on lossy deadzone streams without sign sub-packets.
 
+When built with a compiler that supports `-mapxf` (`HAVE_APX_F`), CMake also compiles APX-F clones of
+the hot AVX-512 encoder kernels (`Enc_avx512.c`, `Pack_avx512.c`, via `apx_rename_enc.h`) and a `target("apxf")` clone of
+`rate_control_find_best_qr_fast()` (`RateControl.c`). `CPU_FLAGS` has no bit for APX-F, so `encoder_dsp_rtcd.c` queries
+`host_has_apxf()` (`CPUID` leaf 7 subleaf 1 `EDX[21]` and OS `XCR0[19]`) and dispatches the APX-F variants automatically
+within the AVX-512 tier while keeping the binary portable to non-APX x86-64 hosts.
+
 ### Coding Tools
 
 The coding tools below are configured in `encoder_init_configuration()` (EncHandle.c) and evaluated per band or per

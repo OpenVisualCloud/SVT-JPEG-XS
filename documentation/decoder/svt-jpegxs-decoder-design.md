@@ -305,6 +305,11 @@ unpack pass so `Decoder.c` skips the separate `inv_precinct_calculate_data()` pa
   `unpack_sign_dequant_inv_sign()` (`*_avx512` or `*_avx2_bmi2`) on non-zero lines to unpack signs via `PDEP` and apply
   deadzone dequantization and `inv_sign` in one pass.
 
+When built with a compiler that supports `-mapxf` (`HAVE_APX_F`), CMake also compiles APX-F clones of
+the hot AVX-512 decoder kernels (`UnPack_avx512.c` and `idwt-avx512.c`, via `apx_rename_dec.h`). `CPU_FLAGS` has no bit
+for APX-F, so `decoder_dsp_rtcd.c` queries `host_has_apxf()` (`CPUID` leaf 7 subleaf 1 `EDX[21]` and OS `XCR0[19]`) and
+dispatches the APX-F variants automatically within the AVX-512 tier while remaining portable to non-APX x86-64 hosts.
+
 ### IDWT [Inverse transform Precinct]
 
 Inverse transform is performed for every component per precinct. The IDWT uses fixed-point arithmetic. Before filtering,

@@ -22,6 +22,7 @@
 #include "UnPack_avx2.h"
 #include "UnPack_avx512.h"
 #include "idwt-avx512.h"
+#include "UnPack_idwt_avx512_apx.h"
 #include "NltDec_avx512.h"
 #include "Dequant_avx512.h"
 #endif /* ARCH_X86_64 */
@@ -275,4 +276,30 @@ void setup_decoder_rtcd_internal(CPU_FLAGS flags) {
         idwt_horiz_lf32_hf16_vert_rct_output_16bit = idwt_horiz_lf32_hf16_vert_rct_output_16bit_avx2;
     }
 #endif /* ARCH_X86_64 */
+#if defined(ARCH_X86_64) && defined(HAVE_APX_F)
+    if ((flags & CPU_FLAGS_AVX512F) && host_has_apxf()) {
+        if (unpack_data == unpack_data_avx512_gfni) unpack_data = unpack_data_avx512_gfni_apx;
+        else if (unpack_data == unpack_data_avx512) unpack_data = unpack_data_avx512_apx;
+        if (unpack_data_dequant_inv_sign == unpack_data_dequant_inv_sign_avx512_gfni)
+            unpack_data_dequant_inv_sign = unpack_data_dequant_inv_sign_avx512_gfni_apx;
+        if (unpack_sign == unpack_sign_avx512) unpack_sign = unpack_sign_avx512_apx;
+        if (unpack_sign_dequant_inv_sign == unpack_sign_dequant_inv_sign_avx512)
+            unpack_sign_dequant_inv_sign = unpack_sign_dequant_inv_sign_avx512_apx;
+        if (unpack_raw_gclis_bytes == unpack_raw_gclis_bytes_avx512) unpack_raw_gclis_bytes = unpack_raw_gclis_bytes_avx512_apx;
+        if (unpack_gclis_sig_scatter == unpack_gclis_sig_scatter_avx512) unpack_gclis_sig_scatter = unpack_gclis_sig_scatter_avx512_apx;
+        if (unpack_gclis_unary_run == unpack_gclis_unary_run_avx512_vbmi2) unpack_gclis_unary_run = unpack_gclis_unary_run_avx512_vbmi2_apx;
+        idwt_horizontal_line_lf16_hf16 = idwt_horizontal_line_lf16_hf16_avx512_apx;
+        idwt_horizontal_line_lf32_hf16 = idwt_horizontal_line_lf32_hf16_avx512_apx;
+        idwt_vertical_line = idwt_vertical_line_avx512_apx;
+        idwt_vertical_line_recalc = idwt_vertical_line_recalc_avx512_apx;
+        idwt_vertical_line_output_8bit = idwt_vertical_line_output_8bit_avx512_apx;
+        idwt_vertical_line_output_16bit = idwt_vertical_line_output_16bit_avx512_apx;
+        idwt_vertical_line_rct_output_8bit = idwt_vertical_line_rct_output_8bit_avx512_apx;
+        idwt_vertical_line_rct_output_16bit = idwt_vertical_line_rct_output_16bit_avx512_apx;
+        idwt_horiz_lf32_hf16_vert_output_8bit = idwt_horiz_lf32_hf16_vert_output_8bit_avx512_apx;
+        idwt_horiz_lf32_hf16_vert_output_16bit = idwt_horiz_lf32_hf16_vert_output_16bit_avx512_apx;
+        idwt_horiz_lf32_hf16_vert_rct_output_8bit = idwt_horiz_lf32_hf16_vert_rct_output_8bit_avx512_apx;
+        idwt_horiz_lf32_hf16_vert_rct_output_16bit = idwt_horiz_lf32_hf16_vert_rct_output_16bit_avx512_apx;
+    }
+#endif
 }
