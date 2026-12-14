@@ -101,10 +101,7 @@
 #endif /* ARCH_AARCH64 */
 
 void setup_decoder_rtcd_internal(CPU_FLAGS flags) {
-    /* Avoid check that pointer is set double, after first  setup. */
-    static uint8_t first_call_setup = 1;
-    uint8_t check_pointer_was_set = first_call_setup;
-    first_call_setup = 0;
+    static RtcdTableState table_state;
     /** Should be done during library initialization,
       but for safe limiting cpu flags again. */
     const CPU_FLAGS host_flags = get_cpu_flags();
@@ -128,6 +125,13 @@ void setup_decoder_rtcd_internal(CPU_FLAGS flags) {
     /* A build for a processor with no SIMD tree of its own has no setter left
      * to read the mask. */
     (void)flags;
+
+    /* The table is process-wide, and another encoder or decoder can be using it. See svt_jxs_rtcd_begin_fill. */
+    if (!svt_jxs_rtcd_begin_fill(&table_state, flags)) {
+        return;
+    }
+    /* Avoid check that pointer is set double, after first setup. */
+    const uint8_t check_pointer_was_set = !table_state.filled;
 
     SET_SSE41_AVX2_AVX512(dequant, dequant_c, dequant_sse4_1, dequant_avx2, dequant_avx512);
     SET_NEON(dequant, dequant_neon);
@@ -275,4 +279,5 @@ void setup_decoder_rtcd_internal(CPU_FLAGS flags) {
         idwt_horiz_lf32_hf16_vert_rct_output_16bit = idwt_horiz_lf32_hf16_vert_rct_output_16bit_avx2;
     }
 #endif /* ARCH_X86_64 */
+    svt_jxs_rtcd_end_fill(&table_state, flags);
 }

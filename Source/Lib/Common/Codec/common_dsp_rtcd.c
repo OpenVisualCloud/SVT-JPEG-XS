@@ -14,6 +14,41 @@
 #include "V210_avx512.h"
 #endif
 
+#ifdef _WIN32
+#include <windows.h>
+static SRWLOCK rtcd_fill_lock = SRWLOCK_INIT;
+static void rtcd_lock(void) {
+    AcquireSRWLockExclusive(&rtcd_fill_lock);
+}
+static void rtcd_unlock(void) {
+    ReleaseSRWLockExclusive(&rtcd_fill_lock);
+}
+#else
+#include <pthread.h>
+static pthread_mutex_t rtcd_fill_lock = PTHREAD_MUTEX_INITIALIZER;
+static void rtcd_lock(void) {
+    pthread_mutex_lock(&rtcd_fill_lock);
+}
+static void rtcd_unlock(void) {
+    pthread_mutex_unlock(&rtcd_fill_lock);
+}
+#endif
+
+int svt_jxs_rtcd_begin_fill(RtcdTableState *table, CPU_FLAGS flags) {
+    rtcd_lock();
+    if (table->filled && table->flags == flags) {
+        rtcd_unlock();
+        return 0;
+    }
+    return 1;
+}
+
+void svt_jxs_rtcd_end_fill(RtcdTableState *table, CPU_FLAGS flags) {
+    table->flags = flags;
+    table->filled = 1;
+    rtcd_unlock();
+}
+
 /**************************************
  * Instruction Set Support
  **************************************/
@@ -136,10 +171,7 @@ CPU_FLAGS get_cpu_flags() {
 #define SET_AVX2_AVX512(ptr, c, avx2, avx512)               SET_FUNCTIONS(ptr, c, 0, 0, 0, 0, 0, 0, 0, 0, avx2, avx512)
 
 void setup_common_rtcd_internal(CPU_FLAGS flags) {
-    /* Avoid check that pointer is set double, after first  setup. */
-    static uint8_t first_call_setup = 1;
-    uint8_t check_pointer_was_set = first_call_setup;
-    first_call_setup = 0;
+    static RtcdTableState table_state;
     /** Should be done during library initialization,
       but for safe limiting CPU flags again. */
     const CPU_FLAGS host_flags = get_cpu_flags();
@@ -159,6 +191,13 @@ void setup_common_rtcd_internal(CPU_FLAGS flags) {
      * to read the mask; the same is true of this table on AArch64. */
     (void)flags;
 
+    /* The table is process-wide, and another encoder or decoder can be using it. See svt_jxs_rtcd_begin_fill. */
+    if (!svt_jxs_rtcd_begin_fill(&table_state, flags)) {
+        return;
+    }
+    /* Avoid check that pointer is set double, after first setup. */
+    const uint8_t check_pointer_was_set = !table_state.filled;
+
     SET_ONLY_C(svt_log2_32, log2_32_c);
     SET_AVX2_AVX512(convert_packed_to_planar_v210,
                     convert_packed_to_planar_v210_c,
@@ -168,4 +207,5 @@ void setup_common_rtcd_internal(CPU_FLAGS flags) {
                     convert_planar_to_packed_v210_c,
                     convert_planar_to_packed_v210_avx2,
                     convert_planar_to_packed_v210_avx512);
+    svt_jxs_rtcd_end_fill(&table_state, flags);
 }
