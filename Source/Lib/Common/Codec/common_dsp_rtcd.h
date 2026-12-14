@@ -35,6 +35,22 @@ int host_has_avx512_vbmi2(void);
 /* GFNI (Galois field instructions), likewise without a CPU_FLAGS bit. */
 int host_has_gfni(void);
 void setup_common_rtcd_internal(CPU_FLAGS flags);
+
+/* The state of a kernel table: whether it is filled, and for which flags. */
+typedef struct RtcdTableState {
+    uint8_t filled;
+    CPU_FLAGS flags;
+} RtcdTableState;
+
+/* The kernel tables are process-wide, and every encoder and decoder init fills them. A fill writes some pointers more
+ * than once: the C kernel first and then each tier that the flags allow, and NULL first for an optional kernel. So an
+ * instance that encodes or decodes while another instance starts can call a different kernel, or a NULL one.
+ *
+ * So a table is filled only when the flags change, and one fill runs at a time. svt_jxs_rtcd_begin_fill returns 0 when
+ * the table already holds the kernels of these flags. Otherwise it returns 1 with the lock of the tables held, and the
+ * caller fills the table and calls svt_jxs_rtcd_end_fill. */
+int svt_jxs_rtcd_begin_fill(RtcdTableState* table, CPU_FLAGS flags);
+void svt_jxs_rtcd_end_fill(RtcdTableState* table, CPU_FLAGS flags);
 uint32_t log2_32_c(uint32_t x);
 RTCD_EXTERN uint32_t (*svt_log2_32)(uint32_t x);
 /* V210 lines, see V210.h */

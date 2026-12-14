@@ -107,10 +107,7 @@
 #define SET_AVX512(ptr, c, avx512)                          SET_FUNCTIONS(ptr, c, 0, 0, 0, 0, 0, 0, 0, 0, 0, avx512)
 
 void setup_encoder_rtcd_internal(CPU_FLAGS flags) {
-    /* Avoid check that pointer is set double, after first  setup. */
-    static uint8_t first_call_setup = 1;
-    uint8_t check_pointer_was_set = first_call_setup;
-    first_call_setup = 0;
+    static RtcdTableState table_state;
     /** Should be done during library initialization,
       but for safe limiting cpu flags again. */
     const CPU_FLAGS host_flags = get_cpu_flags();
@@ -141,6 +138,13 @@ void setup_encoder_rtcd_internal(CPU_FLAGS flags) {
     /* A build for a processor with no SIMD tree of its own has no setter left
      * to read the mask. */
     (void)flags;
+
+    /* The table is process-wide, and another encoder or decoder can be using it. See svt_jxs_rtcd_begin_fill. */
+    if (!svt_jxs_rtcd_begin_fill(&table_state, flags)) {
+        return;
+    }
+    /* Avoid check that pointer is set double, after first setup. */
+    const uint8_t check_pointer_was_set = !table_state.filled;
 
     //SET_AVX2(get_sigflags_gc, get_sigflags_gc_c, get_sigflags_gc_avx2);
     SET_AVX2_AVX512(image_shift, image_shift_c, image_shift_avx2, image_shift_avx512);
@@ -329,4 +333,5 @@ void setup_encoder_rtcd_internal(CPU_FLAGS flags) {
                     count_nonzero_coeffs_deadzone_c,
                     count_nonzero_coeffs_deadzone_avx2,
                     count_nonzero_coeffs_deadzone_avx512);
+    svt_jxs_rtcd_end_fill(&table_state, flags);
 }
