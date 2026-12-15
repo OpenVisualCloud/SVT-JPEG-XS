@@ -135,9 +135,6 @@ void setup_encoder_rtcd_internal(CPU_FLAGS flags) {
     }
 #endif
     // to use C: flags=0
-    /* A build for a processor with no SIMD tree of its own has no setter left
-     * to read the mask. */
-    (void)flags;
 
     /* The table is process-wide, and another encoder or decoder can be using it. See svt_jxs_rtcd_begin_fill. */
     if (!svt_jxs_rtcd_begin_fill(&table_state, flags)) {
