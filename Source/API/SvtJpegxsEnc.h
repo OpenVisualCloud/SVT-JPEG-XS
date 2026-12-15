@@ -32,7 +32,10 @@ typedef struct svt_jpeg_xs_encoder_api {
     uint32_t slice_height;
     CPU_FLAGS
     use_cpu_flags; /* Optional, default CPU_FLAGS_ALL, CPU FLAGS to limit assembly instruction set used by encoder. Max: CPU_FLAGS_ALL
-                    * svt_jpeg_xs_encoder_init() masks it in this struct with the flags detected on the CPU. */
+                    * svt_jpeg_xs_encoder_init() masks it in this struct with the flags detected on the CPU.
+                    * The DSP kernel tables are process-wide, and the flags of the last encoder or decoder init take
+                    * effect. Encoders and decoders that run at the same time must use the same use_cpu_flags: an
+                    * init with other flags while other instances are running is not thread-safe. */
     uint32_t threads_num;      /* Optional, default 0, The number of logical processor which encoder threads run on. */
     uint8_t cpu_profile;       /* Optional, default 0, CPU profile optimizations 0 = Low latency, 1 = Low CPU usage
                                 * With ndecomp_v == 0, 1 is silently replaced by 0. */

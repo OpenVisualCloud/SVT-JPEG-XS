@@ -15,7 +15,10 @@ extern "C" {
 
 typedef struct svt_jpeg_xs_decoder_api {
     /* CPU FLAGS to limit assembly instruction set used by decoder, 0 = C only, CPU_FLAGS_ALL = all.
-     * svt_jpeg_xs_decoder_init() masks it in this struct with the flags detected on the CPU. */
+     * svt_jpeg_xs_decoder_init() masks it in this struct with the flags detected on the CPU.
+     * The DSP kernel tables are process-wide, and the flags of the last encoder or decoder init take
+     * effect. Encoders and decoders that run at the same time must use the same use_cpu_flags: an init
+     * with other flags while other instances are running is not thread-safe. */
     uint64_t use_cpu_flags;
     uint32_t verbose; //VerboseMessages
     uint32_t threads_num; /* Number of threads decoder can create, 0 = minimum number of threads. */
